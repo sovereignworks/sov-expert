@@ -59,35 +59,47 @@ class EgressAllowlistProxy:
             conn.settimeout(self.timeout_s)
             head = bytearray()
             while b"\r\n\r\n" not in head and len(head) < 8192:
-                if not (chunk := conn.recv(4096)):
+                chunk = conn.recv(4096)
+                if not chunk:
                     return
                 head.extend(chunk)
-            if (sep := head.find(b"\r\n\r\n")) == -1:
-                return conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-            parts = bytes(head[:sep]).decode("latin-1", errors="replace").split("\r\n", 1)[0].split()
+            sep = head.find(b"\r\n\r\n")
+            if sep == -1:
+                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            req_line = bytes(head[:sep]).decode("latin-1", errors="replace").split("\r\n", 1)[0]
+            parts = req_line.split()
             if len(parts) != 3 or parts[0].upper() != "CONNECT" or ":" not in parts[1]:
-                return conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                return
             host_raw, port_raw = parts[1].rsplit(":", 1)
             try:
-                host, port = host_raw.strip("[]").lower(), int(port_raw)
+                host = host_raw.strip("[]").lower()
+                port = int(port_raw)
             except ValueError:
-                return conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
             if host not in self.allowed_hosts or port not in self.allowed_ports:
-                return conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
             try:
                 ips = self._resolve(host, port)
                 public_ips = [ip for ip in ips if is_public_ip(ip)]
             except OSError:
-                return conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                return
             if not public_ips or len(public_ips) != len(ips):
-                return conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
             try:
                 upstream = self._dial(public_ips[0], port, self.timeout_s)
             except OSError:
-                return conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                return
             with upstream:
                 conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                if extra := bytes(head[sep + 4 :]):
+                extra = bytes(head[sep + 4 :])
+                if extra:
                     upstream.sendall(extra)
                 conn.settimeout(None)
                 upstream.settimeout(None)

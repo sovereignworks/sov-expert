@@ -160,9 +160,13 @@ class SandboxedAcpHost:
             raise
 
     def cleanup(self) -> None:
-        for srv in self._servers:
-            srv.close()
-        for td in self._tmpdirs:
-            td.cleanup()
-        self._servers.clear()
-        self._tmpdirs.clear()
+        try:
+            for srv in self._servers:
+                srv.close()
+        finally:
+            self._servers.clear()
+            try:
+                for td in self._tmpdirs:
+                    td.cleanup()
+            finally:
+                self._tmpdirs.clear()

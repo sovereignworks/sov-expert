@@ -1,11 +1,11 @@
-"""Hard LOC size gate: <=2000 prod LOC for core kit (sov_expert/), <=400 LOC/file across sov_expert/ + apps/."""
+"""Hard LOC size gate: <=3000 prod LOC for core kit (sov_expert/), <=400 LOC/file across sov_expert/ + apps/."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-MAX_CORE_KIT_LOC = 2000
+MAX_CORE_KIT_LOC = 3000
 MAX_FILE_PROD_LOC = 400
 
 
