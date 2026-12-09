@@ -358,14 +358,20 @@ def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: 
             assert gated["status"] == "REQUIRES_CONFIRMATION"
 
             # Direct bridge checks: userinfo rejected without echoing secret, legacy program_code popped cleanly.
-            from apps.sovworks_mcp import SovControlBridge
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("sovworks_mcp", REPO_ROOT / "apps" / "sovworks_mcp.py")
+            assert spec is not None and spec.loader is not None
+            sw_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sw_mod)
+            bridge_cls = sw_mod.SovControlBridge
 
             with pytest.raises(ValueError) as exc_info:
-                SovControlBridge("http://user:supersecret@127.0.0.1:18785")
+                bridge_cls("http://user:supersecret@127.0.0.1:18785")
             assert "supersecret" not in str(exc_info.value)
             with pytest.raises(ValueError):
-                SovControlBridge("http://:@127.0.0.1:18785")
-            bridge = SovControlBridge(f"http://127.0.0.1:{srv.server_address[1]}", token="test-ctl-tok")
+                bridge_cls("http://:@127.0.0.1:18785")
+            bridge = bridge_cls(f"http://127.0.0.1:{srv.server_address[1]}", token="test-ctl-tok")
             res = bridge.call("sovworks.get_program_state", {"program_code": "CODEX"})
             assert res["data"]["program"] == "CODEX"
         finally:

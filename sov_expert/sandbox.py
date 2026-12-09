@@ -160,13 +160,18 @@ class SandboxedAcpHost:
             raise
 
     def cleanup(self) -> None:
-        try:
-            for srv in self._servers:
-                srv.close()
-        finally:
-            self._servers.clear()
+        first_err: Exception | None = None
+        while self._servers:
+            srv = self._servers.pop()
             try:
-                for td in self._tmpdirs:
-                    td.cleanup()
-            finally:
-                self._tmpdirs.clear()
+                srv.close()
+            except Exception as exc:  # noqa: BLE001
+                first_err = first_err or exc
+        while self._tmpdirs:
+            td = self._tmpdirs.pop()
+            try:
+                td.cleanup()
+            except Exception as exc:  # noqa: BLE001
+                first_err = first_err or exc
+        if first_err is not None:
+            raise first_err

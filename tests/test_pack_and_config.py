@@ -151,7 +151,8 @@ def test_size_gate_counts_sov_expert_and_apps_and_rejects_oversize(tmp_path: Pat
     ok, total, rows, violations = mod.check_repo(REPO_ROOT)
     assert ok is True
     assert violations == []
-    assert total <= 3000
+    assert mod.MAX_CORE_KIT_LOC == 3000
+    assert total <= mod.MAX_CORE_KIT_LOC
     assert any(r[0] == "apps/codex_mcp.py" for r in rows)
 
     # Synthetic violation (>400 LOC in apps/) must fail the gate.
