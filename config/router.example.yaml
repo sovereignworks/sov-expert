@@ -12,27 +12,24 @@ local_lanes:
     timeout_s: 60.0
     max_tool_steps: 6
 
+# Only verified vendor lockdown profiles are accepted by sandbox.py (claude, agy, acp-peer).
+# allow_network defaults to false; set allow_network: true only for explicitly authorized cloud APIs.
 subscription_lanes:
-  claude-acp:
+  claude-restricted:
     vendor_profile: claude
-    command: ["claude", "acp"]
-    allow_network: true
-    env_allowlist: []
-  codex-acp:
-    vendor_profile: codex
-    command: ["codex", "acp"]
-    allow_network: true
+    command: ["/usr/bin/claude"]
+    allow_network: false
     env_allowlist: []
   agy-acp:
     vendor_profile: agy
-    command: ["agy", "acp"]
-    allow_network: true
+    command: ["/usr/local/bin/agy", "acp"]
+    allow_network: false
     env_allowlist: []
 
 tiers:
   fast-local: local-default
-  frontier-judge: claude-acp
-  frontier-coder: codex-acp
+  frontier-judge: claude-restricted
+  frontier-agent: agy-acp
 
 # Blank paid-API slot: disabled by default; requires Mark's explicit word (approved_by_mark: true).
 api_cheap:
