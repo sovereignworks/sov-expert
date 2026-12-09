@@ -31,8 +31,8 @@ class SovControlBridge:
 
     def __init__(self, base_url: str, *, token: str = "", timeout_s: float = 20.0) -> None:
         parsed = urllib.parse.urlparse(base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
-            raise ValueError(f"SOV_CONTROL_URL must be http(s) without userinfo: {base_url!r}")
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or "@" in parsed.netloc:
+            raise ValueError("SOV_CONTROL_URL must be an http(s) URL without embedded userinfo")
         self.endpoint = base_url.rstrip("/") + "/mcp"
         self.token, self.timeout_s = token, timeout_s
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
@@ -45,8 +45,9 @@ class SovControlBridge:
         if target not in _ALLOWED_TOOLS:
             raise ValueError(f"Unknown SovWorks tool: {tool_name}")
         fwd_args = dict(args)
-        if "program_code" in fwd_args and "program" not in fwd_args:
-            fwd_args["program"] = fwd_args.pop("program_code")
+        legacy_program = fwd_args.pop("program_code", None)
+        if legacy_program is not None and "program" not in fwd_args:
+            fwd_args["program"] = legacy_program
         self._req_id += 1
         body = {
             "jsonrpc": "2.0", "id": self._req_id, "method": "tools/call",

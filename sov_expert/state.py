@@ -113,32 +113,54 @@ class StateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SCHEMA_SQL)
-        self._migrate_v1_if_needed()
+        try:
+            self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_v1_if_needed()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _table_columns(self, table: str) -> set[str]:
+        return {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})")}
+
+    def _needs_v1_migration(self) -> bool:
+        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone():
+            return True
+        return any("scope" not in self._table_columns(t) for t in ("sessions", "audit_log", "memories"))
 
     def _migrate_v1_if_needed(self) -> None:
-        cols = lambda t: {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
+        # Fast unlocked pre-check so read-only CLI commands don't contend for a write lock on v1.1 DBs.
+        if not self._needs_v1_migration():
+            return
+        # Uses default legacy isolation_level where explicit BEGIN IMMEDIATE starts an atomic write tx.
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone():
-                raise StateError("Interrupted migration detected: memories_v1 exists")
+                raise StateError(
+                    "Interrupted migration detected: table memories_v1 exists. "
+                    "Inspect memories_v1 and recover rows into memories before dropping memories_v1."
+                )
             for tbl in ("sessions", "audit_log"):
-                if "scope" not in cols(tbl):
+                if "scope" not in self._table_columns(tbl):
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
-            if "scope" not in cols("memories"):
+            if "scope" not in self._table_columns("memories"):
                 for stmt in (
-                    "DROP TRIGGER IF EXISTS memories_ai", "DROP TRIGGER IF EXISTS memories_ad",
-                    "DROP TRIGGER IF EXISTS memories_au", "ALTER TABLE memories RENAME TO memories_v1",
+                    "DROP TRIGGER IF EXISTS memories_ai",
+                    "DROP TRIGGER IF EXISTS memories_ad",
+                    "DROP TRIGGER IF EXISTS memories_au",
+                    "ALTER TABLE memories RENAME TO memories_v1",
                     _MEM_TABLE_DDL,
                     "INSERT INTO memories(id, expert_id, scope, key, content, tags, created_at, updated_at)"
                     " SELECT id, expert_id, '', key, content, tags, created_at, updated_at FROM memories_v1",
-                    "DROP TABLE memories_v1", *_MEM_TRIGGER_DDLS,
+                    "DROP TABLE memories_v1",
+                    *_MEM_TRIGGER_DDLS,
                     "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
                 ):
                     self._conn.execute(stmt)
             self._conn.execute("COMMIT")
         except Exception:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
     def __enter__(self) -> StateStore:

@@ -153,9 +153,11 @@ def test_v1_database_migrates_cleanly_to_v11_with_scoped_audit_on_approval(tmp_p
     c3.close()
     with pytest.raises(sqlite3.OperationalError):
         StateStore(bad_db, pack_roots=pack.all_roots())
-    # Verify rollback preserved original legacy row and left NO stranded memories_v1!
+    # Verify rollback preserved original legacy row, left NO stranded memories_v1, AND rolled back ALTER TABLE sessions!
     c4 = sqlite3.connect(str(bad_db))
     assert c4.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone() is None
+    sess_cols = {str(r[1]) for r in c4.execute("PRAGMA table_info(sessions)")}
+    assert "scope" not in sess_cols
     assert c4.execute("SELECT content FROM memories WHERE key='legacy'").fetchone()[0] == "Legacy airship fact"
     c4.close()
 
@@ -354,6 +356,24 @@ def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: 
                 "sovworks.request_sprint_approval", {"program": "CODEX"}, session_id=sid, lane="local"
             )
             assert gated["status"] == "REQUIRES_CONFIRMATION"
+
+            # Direct bridge checks: userinfo rejected without echoing secret, legacy program_code popped cleanly.
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("sovworks_mcp", REPO_ROOT / "apps" / "sovworks_mcp.py")
+            assert spec is not None and spec.loader is not None
+            sw_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sw_mod)
+            bridge_cls = sw_mod.SovControlBridge
+
+            with pytest.raises(ValueError) as exc_info:
+                bridge_cls("http://user:supersecret@127.0.0.1:18785")
+            assert "supersecret" not in str(exc_info.value)
+            with pytest.raises(ValueError):
+                bridge_cls("http://:@127.0.0.1:18785")
+            bridge = bridge_cls(f"http://127.0.0.1:{srv.server_address[1]}", token="test-ctl-tok")
+            res = bridge.call("sovworks.get_program_state", {"program_code": "CODEX"})
+            assert res["data"]["program"] == "CODEX"
         finally:
             gw.close()
             srv.shutdown()
