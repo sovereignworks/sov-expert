@@ -285,14 +285,17 @@ class StateStore:
             )
             if cur.rowcount != 1:
                 raise StateError(f"Ticket {ticket_id} is not pending, expired, or missing")
-        t = self.get_confirmation(ticket_id)
-        self.record_audit(
-            expert_id=t["expert_id"], session_id=t["session_id"], lane=f"human:{resolved_by.strip()}",
-            tool_name=t["tool_name"], data_class="confirmation",
-            decision=f"CONFIRMATION_{decision.upper()}", args_sha256=t["args_sha256"],
-            ticket_id=ticket_id, detail=note.strip(),
-        )
-        return t
+            row = self._conn.execute(
+                "SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)
+            ).fetchone()
+            self._conn.execute(
+                "INSERT INTO audit_log(ts, expert_id, session_id, lane, tool_name, data_class, "
+                "decision, args_sha256, ticket_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, row["expert_id"], row["session_id"], f"human:{resolved_by.strip()}",
+                 row["tool_name"], "confirmation", f"CONFIRMATION_{decision.upper()}",
+                 row["args_sha256"], ticket_id, note.strip()),
+            )
+        return self.get_confirmation(ticket_id)
 
     def consume_confirmation(
         self, ticket_id: str, *, expert_id: str, session_id: str, tool_name: str, args_sha256: str

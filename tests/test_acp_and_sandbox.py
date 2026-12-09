@@ -1,4 +1,4 @@
-"""Tests for ACP v1 protocol, local bounded loop, cross-expert guard, and host-outside-bwrap sandbox."""
+"""Tests for ACP v1 interop, local approve-resume, and real-bwrap bidirectional MCP bridge."""
 
 from __future__ import annotations
 
@@ -24,18 +24,20 @@ from sov_expert.state import MAX_BRIEF_BYTES, StateError, StateStore
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_local_acp_bounded_loop_bad_json_recovery_and_cross_expert_guard(tmp_path: Path) -> None:
+def test_local_acp_approve_resume_after_private_read_and_cross_expert_guard(tmp_path: Path) -> None:
+    """Prove local --ticket survives an ALLOWED_PRIVATE_READ call before hitting gated write."""
     pack = load_pack(REPO_ROOT / "packs" / "codex-sage")
-    step = {"n": 0}
+    writes: list[dict[str, Any]] = []
+    phase = {"turn": 0, "step": 0}
 
     def fake_llm(_m: list[dict[str, Any]], _t: list[dict[str, Any]]) -> dict[str, Any]:
-        step["n"] += 1
-        if step["n"] == 1:
+        phase["step"] += 1
+        if phase["step"] == 1:
             return {
                 "role": "assistant",
-                "tool_calls": [{"id": "c1", "function": {"name": "expert.load_skill", "arguments": "{bad"}}],
+                "tool_calls": [{"id": "c1", "function": {"name": "codex.list_stories", "arguments": "{}"}}],
             }
-        if step["n"] == 2:
+        if phase["step"] == 2:
             return {
                 "role": "assistant",
                 "tool_calls": [
@@ -48,37 +50,46 @@ def test_local_acp_bounded_loop_bad_json_recovery_and_cross_expert_guard(tmp_pat
                     }
                 ],
             }
-        return {"role": "assistant", "content": "Done."}
+        return {"role": "assistant", "content": "Scene drafted cleanly."}
 
     with StateStore(tmp_path / "state.db", pack_root=pack.root) as st:
         sid = st.create_session(pack.expert_id, "local-default")["session_id"]
         other_sid = st.create_session("other-expert", "local-default")["session_id"]
-        gw = PolicyGateway(pack, st)
+        gw = PolicyGateway(
+            pack, st,
+            handlers={
+                "codex.list_stories": lambda _a: {"stories": [{"id": 1}]},
+                "codex.create_scene_draft": lambda a: (writes.append(a) or {"scene": {"id": 55}}),
+            },
+        )
         agent = LocalAcpAgent(
             pack=pack, state=st, gateway=gw,
-            broker=LocalBrokerConfig(max_tool_steps=4), completion_fn=fake_llm,
+            broker=LocalBrokerConfig(max_tool_steps=5), completion_fn=fake_llm,
         )
-        # Cross-expert session attach MUST fail closed.
         with pytest.raises(StateError, match="another expert"):
             agent.run_turn(session_id=other_sid, message="steal history")
 
-        out = agent.run_turn(session_id=sid, message="Draft opening scene")
-        assert out["tool_calls"][0]["outcome"]["status"] == "BAD_ARGS"
-        assert out["pending_confirmation"] is not None
-        assert out["pending_confirmation"]["status"] == "REQUIRES_CONFIRMATION"
+        # Turn 1: reads list_stories (ALLOWED_PRIVATE_READ), then halts on create_scene_draft.
+        t1 = agent.run_turn(session_id=sid, message="Draft opening scene")
+        assert t1["pending_confirmation"] is not None
+        tid = t1["pending_confirmation"]["ticket_id"]
+        assert writes == []
+
+        # Approve ticket -> Turn 2 reads list_stories FIRST, then executes gated write with same ticket!
+        st.resolve_confirmation(tid, "approved", resolved_by="mark")
+        phase["step"] = 0
+        t2 = agent.run_turn(session_id=sid, message="Go ahead", confirmation_ticket_id=tid)
+        assert t2["pending_confirmation"] is None
+        assert t2["reply"] == "Scene drafted cleanly."
+        assert len(writes) == 1
 
 
-def test_sandbox_fail_closed_lockdown_and_strict_file_allowlist(tmp_path: Path) -> None:
-    assert "--restricted" in vendor_lockdown_args("claude", "/run/sov-mcp-config.json")
-    assert "--strict-mcp-config" in vendor_lockdown_args("claude", "/run/sov-mcp-config.json")
-    assert "--sandbox" in vendor_lockdown_args("agy", "/run/sov-mcp-config.json")
-
-    # Unknown / unverified profiles MUST fail closed.
-    for bad_prof in ("generic", "codex", "unknown", ""):
+def test_sandbox_v1_fail_closed_profiles_and_strict_file_allowlist(tmp_path: Path) -> None:
+    assert vendor_lockdown_args("acp-stdio", "/run/sov-mcp-config.json") == []
+    for unverified in ("generic", "claude", "agy", "codex", "unknown", ""):
         with pytest.raises(SandboxError, match="Unsupported or unverified"):
-            vendor_lockdown_args(bad_prof, "/run/sov-mcp-config.json")
+            vendor_lockdown_args(unverified, "/run/sov-mcp-config.json")
 
-    # Files outside allowed_ro_roots (including /etc/shadow, ~/.netrc, directories, symlinks) MUST fail.
     for forbidden in (Path("/etc/passwd"), Path.home(), tmp_path):
         with pytest.raises(SandboxError):
             build_bwrap_argv(("/bin/true",), ro_files=(forbidden,), allowed_ro_roots=(tmp_path / "only",))
@@ -92,43 +103,60 @@ def test_sandbox_fail_closed_lockdown_and_strict_file_allowlist(tmp_path: Path) 
         build_bwrap_argv(("/bin/true",), ro_files=(link,), allowed_ro_roots=(link.parent,))
 
 
-def test_real_bwrap_end_to_end_host_gateway_socket_and_lane_switch(
+def test_real_bwrap_bidirectional_mcp_bridge_and_acp_v1_interop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End-to-end: sandboxed ACP peer inside bwrap talks ONLY to host-side Unix socket PolicyGateway."""
+    """Real bwrap ACP peer runs initialize->notifications/initialized->tools/list->tools/call
+    through /run/sov-mcp-bridge.py, emits session/update chunks & colliding-id permission request."""
     peer_script = tmp_path / "acp_peer.py"
     peer_script.write_text(
-        "import json, os, socket, sys\n"
-        "sock_path = sys.argv[sys.argv.index('--mcp-socket') + 1]\n"
-        "def gw_call(name, args):\n"
-        "    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
-        "        s.connect(sock_path)\n"
-        "        r, w = s.makefile('r'), s.makefile('w')\n"
-        "        w.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call',\n"
-        "                'params':{'name':name,'arguments':args}}) + '\\n'); w.flush()\n"
-        "        return json.loads(r.readline())['result']['structuredContent']\n"
-        "brief_seen = ''\n"
+        "import json, os, subprocess, sys\n"
+        "mcp_cfg = None\n"
+        "def run_bridge_sequence(ticket):\n"
+        "    p = subprocess.Popen([mcp_cfg['command'], *mcp_cfg['args']],\n"
+        "                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
+        "    def send(obj): p.stdin.write(json.dumps(obj)+'\\n'); p.stdin.flush()\n"
+        "    send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}})\n"
+        "    init = json.loads(p.stdout.readline())\n"
+        "    # Real MCP notification with NO id — bridge MUST NOT deadlock here!\n"
+        "    send({'jsonrpc':'2.0','method':'notifications/initialized'})\n"
+        "    send({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})\n"
+        "    tlist = json.loads(p.stdout.readline())['result']['tools']\n"
+        "    send({'jsonrpc':'2.0','id':3,'method':'tools/call',\n"
+        "          'params':{'name':'codex.list_stories','arguments':{}}})\n"
+        "    stories = json.loads(p.stdout.readline())['result']['structuredContent']\n"
+        "    wargs = {'story_id': 1, 'title': 'Bridge Scene'}\n"
+        "    if ticket: wargs['_confirmation_ticket_id'] = ticket\n"
+        "    send({'jsonrpc':'2.0','id':4,'method':'tools/call',\n"
+        "          'params':{'name':'codex.create_scene_draft','arguments':wargs}})\n"
+        "    write_out = json.loads(p.stdout.readline())['result']['structuredContent']\n"
+        "    p.stdin.close(); p.wait(timeout=3)\n"
+        "    return init['result']['serverInfo']['name'], len(tlist), stories['ok'], write_out\n"
         "for line in sys.stdin:\n"
         "    req = json.loads(line); m, rid = req['method'], req['id']\n"
-        "    # Emit an interleaved notification before the real response to prove id-matching!\n"
-        "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{}}) + '\\n')\n"
         "    if m == 'initialize':\n"
         "        res = {'protocolVersion': 1, 'sandbox': os.environ.get('SOV_EXPERT_SANDBOX'),\n"
-        "               'home': os.environ.get('HOME'), 'secret_leaked': 'SOV_FAKE_SECRET' in os.environ,\n"
-        "               'sovworks_visible': os.path.exists('/etc/sovworks')}\n"
+        "               'secret_leaked': 'SOV_FAKE_SECRET' in os.environ}\n"
         "    elif m == 'session/new':\n"
-        "        brief_seen = req['params'].get('handoffBrief', '')\n"
-        "        res = {'sessionId': req['params'].get('sessionId', 'p1')}\n"
+        "        mcp_cfg = req['params']['mcpServers'][0]\n"
+        "        res = {'sessionId': 'peer_s1', 'has_env': 'env' in mcp_cfg}\n"
         "    elif m == 'session/prompt':\n"
-        "        ticket = req['params'].get('confirmationTicketId')\n"
-        "        stories = gw_call('codex.list_stories', {})\n"
-        "        wargs = {'story_id': 1, 'title': 'Sandboxed Scene'}\n"
-        "        if ticket: wargs['_confirmation_ticket_id'] = ticket\n"
-        "        write_out = gw_call('codex.create_scene_draft', wargs)\n"
-        "        db_p = str(sys.argv[1]).replace('acp_peer.py', 'state.db')\n"
-        "        res = {'stopReason': 'end_turn', 'reply': 'brief_ok:' + str(bool(brief_seen)),\n"
-        "               'stories_ok': stories['ok'], 'write_outcome': write_out,\n"
-        "               'state_db_visible': os.path.exists(db_p)}\n"
+        "        # Test colliding-id agent-to-client request: client MUST reject without hanging!\n"
+        "        perm = {'jsonrpc':'2.0','id':rid,'method':'session/request_permission','params':{}}\n"
+        "        sys.stdout.write(json.dumps(perm) + '\\n'); sys.stdout.flush()\n"
+        "        perm_reply = json.loads(sys.stdin.readline())\n"
+        "        tkt = req['params'].get('confirmationTicketId')\n"
+        "        srv_name, ntools, stories_ok, wout = run_bridge_sequence(tkt)\n"
+        "        blocks = req['params']['prompt']\n"
+        "        brief_ok = any('Session Handoff Brief' in b.get('text','') for b in blocks)\n"
+        "        txt = f'bridge={srv_name};brief={brief_ok};perm_err={\"error\" in perm_reply}'\n"
+        "        chunk = {'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'peer_s1',\n"
+        "                 'update':{'sessionUpdate':'agent_message_chunk',\n"
+        "                           'content':{'type':'text','text':txt}}}}\n"
+        "        sys.stdout.write(json.dumps(chunk) + '\\n')\n"
+        "        db_p = str(sys.argv[0]).replace('acp_peer.py', 'state.db')\n"
+        "        res = {'stopReason': 'end_turn', 'tools_count': ntools, 'stories_ok': stories_ok,\n"
+        "               'write_outcome': wout, 'state_db_visible': os.path.exists(db_p)}\n"
         "    else:\n"
         "        res = {'ok': True}\n"
         "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res}) + '\\n')\n"
@@ -139,7 +167,7 @@ def test_real_bwrap_end_to_end_host_gateway_socket_and_lane_switch(
     monkeypatch.setenv("SOV_FAKE_SECRET", "must-not-enter-sandbox")
     pack = load_pack(REPO_ROOT / "packs" / "codex-sage")
     sub_cfg = SubscriptionLaneConfig(
-        name="peer-sub", vendor_profile="acp-peer", command=("/usr/bin/python3", str(peer_script)),
+        name="peer-sub", vendor_profile="acp-stdio", command=("/usr/bin/python3", str(peer_script)),
         allow_network=False,
     )
     disabled_router = RouterConfig(
@@ -169,22 +197,17 @@ def test_real_bwrap_end_to_end_host_gateway_socket_and_lane_switch(
             st, enabled_router, sid, "frontier-judge", pack=pack, gateway=gw,
             handshake=True, ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
         )
-        assert sw["handshake_ok"] is True
-        assert sw["brief_bytes"] <= MAX_BRIEF_BYTES
-        assert sw["peer_protocol_version"] == 1
+        assert sw["handshake_ok"] is True and sw["brief_bytes"] <= MAX_BRIEF_BYTES
 
-        # Turn 1: sandboxed peer reads via host gateway, gets REQUIRES_CONFIRMATION on write, cannot see DB!
         t1 = run_session_turn(
             pack=pack, state=st, gateway=gw, router=enabled_router, session_id=sid,
             message="Draft scene", ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
         )
-        assert t1["stories_ok"] is True
-        assert t1["reply"] == "brief_ok:True"
+        assert t1["stories_ok"] is True and t1["tools_count"] >= 4
         assert t1["state_db_visible"] is False
-        assert t1["write_outcome"]["status"] == "REQUIRES_CONFIRMATION"
-        assert writes == []
+        assert t1["reply"] == "bridge=sov-expert-gateway;brief=True;perm_err=True"
+        assert t1["write_outcome"]["status"] == "REQUIRES_CONFIRMATION" and writes == []
 
-        # Host approves ticket -> Turn 2 executes ONCE through host gateway!
         tid = t1["write_outcome"]["ticket_id"]
         st.resolve_confirmation(tid, "approved", resolved_by="mark")
         t2 = run_session_turn(
@@ -193,6 +216,5 @@ def test_real_bwrap_end_to_end_host_gateway_socket_and_lane_switch(
             ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
         )
         assert t2["write_outcome"]["ok"] is True
-        assert t2["write_outcome"]["status"] == "ALLOWED_CONFIRMED"
-        assert len(writes) == 1
+        assert t2["write_outcome"]["status"] == "ALLOWED_CONFIRMED" and len(writes) == 1
         assert os.environ.get("SOV_FAKE_SECRET") == "must-not-enter-sandbox"

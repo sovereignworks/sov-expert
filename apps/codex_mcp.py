@@ -21,15 +21,10 @@ def _pos_int(val: Any, name: str) -> int:
 class CodexApiClient:
     """Authenticated HTTP client for The Infinite Codex (session-cookie auth, no DB access)."""
 
-    def __init__(
-        self, base_url: str, *, username: str = "", password: str = "", timeout_s: float = 15.0
-    ) -> None:
+    def __init__(self, base_url: str, *, username: str = "", password: str = "", timeout_s: float = 15.0) -> None:
         self.base_url = base_url.rstrip("/")
-        self.username, self.password, self.timeout_s = username, password, timeout_s
-        self._opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
-        )
-        self._logged_in = False
+        self.username, self.password, self.timeout_s, self._logged_in = username, password, timeout_s, False
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
     def _raw(self, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -58,16 +53,12 @@ class CodexApiClient:
         if tool_name == "codex.list_stories":
             return {"stories": self._request("GET", "/api/stories/summaries")}
         if tool_name == "codex.get_story_tree":
-            sid = _pos_int(args["story_id"], "story_id")
-            return {"tree": self._request("GET", f"/api/stories/{sid}/tree")}
+            return {"tree": self._request("GET", f"/api/stories/{_pos_int(args['story_id'], 'story_id')}/tree")}
         if tool_name == "codex.get_scene_prose":
-            scid = _pos_int(args["scene_id"], "scene_id")
-            return {"prose": self._request("GET", f"/api/scenes/{scid}/prose")}
+            return {"prose": self._request("GET", f"/api/scenes/{_pos_int(args['scene_id'], 'scene_id')}/prose")}
         if tool_name == "codex.preview_outline_switch":
-            sid = _pos_int(args["story_id"], "story_id")
-            return {"preview": self._request(
-                "POST", f"/api/stories/{sid}/framework/preview", {"framework": str(args["framework"])}
-            )}
+            sid, fw = _pos_int(args["story_id"], "story_id"), str(args["framework"])
+            return {"preview": self._request("POST", f"/api/stories/{sid}/framework/preview", {"framework": fw})}
         if tool_name == "codex.create_scene_draft":
             sid = _pos_int(args["story_id"], "story_id")
             opts = ("act_id", "subsection_id", "goal", "conflict", "disaster",
@@ -76,23 +67,17 @@ class CodexApiClient:
             return {"scene": self._request("POST", f"/api/stories/{sid}/scenes", body)}
         if tool_name == "codex.update_scene_card":
             sid, scid = _pos_int(args["story_id"], "story_id"), _pos_int(args["scene_id"], "scene_id")
-            patch = dict(args.get("patch") or {})
-            return {"scene": self._request("PATCH", f"/api/stories/{sid}/scenes/{scid}", patch)}
+            return {"scene": self._request("PATCH", f"/api/stories/{sid}/scenes/{scid}", dict(args.get("patch") or {}))}
         if tool_name == "codex.apply_outline_switch":
             sid = _pos_int(args["story_id"], "story_id")
-            body = {
-                "framework": str(args["framework"]),
-                "expected_tree_version": args["expected_tree_version"],
-            }
+            body = {"framework": str(args["framework"]), "expected_tree_version": args["expected_tree_version"]}
             if "mapping" in args:
                 body["mapping"] = args["mapping"]
             return {"tree": self._request("POST", f"/api/stories/{sid}/framework/apply", body)}
         raise ValueError(f"Unknown CODEX tool: {tool_name}")
 
 
-def serve_codex_mcp_stdio(
-    client: CodexApiClient, *, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout
-) -> None:
+def serve_codex_mcp_stdio(client: CodexApiClient, *, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
     for raw_line in stdin:
         if not raw_line.strip():
             continue
@@ -109,9 +94,8 @@ def serve_codex_mcp_stdio(
         try:
             if method == "initialize":
                 res: dict[str, Any] = {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
                     "serverInfo": {"name": "codex-mcp", "version": "0.1.0"},
-                    "capabilities": {"tools": {}},
                 }
             elif method == "tools/call":
                 res = client.dispatch(str(params["name"]), dict(params.get("arguments") or {}))
@@ -125,12 +109,10 @@ def serve_codex_mcp_stdio(
 
 
 def main() -> int:
-    client = CodexApiClient(
+    serve_codex_mcp_stdio(CodexApiClient(
         os.environ.get("CODEX_BASE_URL", "http://sov-apps:8091"),
-        username=os.environ.get("CODEX_USERNAME", ""),
-        password=os.environ.get("CODEX_PASSWORD", ""),
-    )
-    serve_codex_mcp_stdio(client)
+        username=os.environ.get("CODEX_USERNAME", ""), password=os.environ.get("CODEX_PASSWORD", ""),
+    ))
     return 0
 
 

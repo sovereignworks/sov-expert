@@ -14,14 +14,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from sov_expert.config import LocalBrokerConfig, RouterConfig
-from sov_expert.gateway import (
-    PolicyGateway,
-    close_subprocess,
-    drain_stderr,
-    jsonrpc_err,
-    read_jsonrpc_response,
-)
+from sov_expert.gateway import PolicyGateway
 from sov_expert.pack import ExpertPack
+from sov_expert.rpc import close_subprocess, drain_stderr, jsonrpc_err, read_jsonrpc_response
 from sov_expert.state import StateStore
 
 CompletionFn = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
@@ -72,7 +67,6 @@ class LocalAcpAgent:
         self._complete: CompletionFn = completion_fn or (
             lambda msgs, tools: _openai_chat_completion(self.broker, msgs, tools)
         )
-        self._handoff_briefs: dict[str, str] = {}
 
     def handle_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
@@ -89,8 +83,6 @@ class LocalAcpAgent:
                     self.pack.expert_id, self.lane_id, pack_sha256=self.pack.pack_sha256
                 )
             )
-            if params.get("handoffBrief"):
-                self._handoff_briefs[sess["session_id"]] = str(params["handoffBrief"])
             return {"sessionId": sess["session_id"]}
         if method == "session/prompt":
             return self.run_turn(
@@ -107,8 +99,7 @@ class LocalAcpAgent:
         sess = self.state.get_session(session_id, expected_expert_id=self.pack.expert_id)
         self.state.append_turn(session_id, "user", self.lane_id, message)
         sys_parts = [self.pack.index_text]
-        brief = self._handoff_briefs.get(session_id) or sess.get("summary_brief") or ""
-        if brief:
+        if brief := (sess.get("summary_brief") or ""):
             sys_parts.append(f"## Active Session Handoff Brief\n{brief}")
         messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
         for turn in self.state.get_turns(session_id, limit=8, expected_expert_id=self.pack.expert_id):
@@ -138,7 +129,7 @@ class LocalAcpAgent:
                         tname, targs, session_id=session_id, lane=self.lane_id,
                         confirmation_ticket_id=ticket,
                     )
-                    if outcome.get("status") != "ALLOWED":
+                    if outcome.get("status") in ("ALLOWED_CONFIRMED", "CONFIRMATION_INVALID"):
                         ticket = None
                 executed.append({"tool": tname, "args": targs, "outcome": outcome})
                 messages.append({"role": "tool", "tool_call_id": str(tc.get("id", "call_0")),
@@ -177,7 +168,18 @@ class LocalAcpAgent:
             if req_id is None:
                 continue
             try:
-                res = self.handle_rpc(str(req.get("method", "")), dict(req.get("params") or {}))
+                method = str(req.get("method", ""))
+                params = dict(req.get("params") or {})
+                res = self.handle_rpc(method, params)
+                if method == "session/prompt" and res.get("reply"):
+                    note = {
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": res.get("sessionId"), "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": str(res["reply"])},
+                        }},
+                    }
+                    stdout.write(json.dumps(note) + "\n")
                 out = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
             except Exception as exc:  # noqa: BLE001
                 out = jsonrpc_err(req_id, -32000, str(exc))
@@ -186,15 +188,24 @@ class LocalAcpAgent:
 
 
 class AcpSubprocessClient:
-    """Standard ACP v1 client over stdio with stderr draining, id matching, and timeouts."""
+    """Standard ACP v1 client over stdio with stderr drain, chunk accumulation, and timeouts."""
 
-    def __init__(self, proc: subprocess.Popen[bytes], timeout_s: float = 30.0) -> None:
+    def __init__(self, proc: subprocess.Popen[bytes], timeout_s: float = 120.0) -> None:
         self._proc, self.timeout_s, self._req_id = proc, timeout_s, 0
         self._stderr_buf: deque[str] = deque(maxlen=50)
         self._rbuf = bytearray()
         threading.Thread(target=drain_stderr, args=(proc.stderr, self._stderr_buf), daemon=True).start()
 
-    def rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _reject_agent_request(self, req: dict[str, Any]) -> None:
+        if self._proc.stdin is None:
+            return
+        reply = jsonrpc_err(req.get("id"), -32601, f"Client denied agent request: {req.get('method')}")
+        self._proc.stdin.write((reply + "\n").encode("utf-8"))
+        self._proc.stdin.flush()
+
+    def rpc(
+        self, method: str, params: dict[str, Any] | None = None, *, chunks: list[str] | None = None
+    ) -> dict[str, Any]:
         if self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError("ACP subprocess pipes unavailable")
         self._req_id += 1
@@ -202,7 +213,8 @@ class AcpSubprocessClient:
         self._proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
         self._proc.stdin.flush()
         return read_jsonrpc_response(
-            self._proc.stdout.fileno(), self._rbuf, self._req_id, self.timeout_s, self._stderr_buf
+            self._proc.stdout.fileno(), self._rbuf, self._req_id, self.timeout_s, self._stderr_buf,
+            chunks=chunks, on_agent_request=self._reject_agent_request,
         )
 
     def initialize(self) -> dict[str, Any]:
@@ -210,23 +222,26 @@ class AcpSubprocessClient:
         return self.rpc("initialize", {"protocolVersion": ACP_PROTOCOL_VERSION, "clientInfo": info})
 
     def new_session(
-        self, *, cwd: str = "/work", mcp_servers: list[dict[str, object]] | None = None,
-        session_id: str | None = None, handoff_brief: str = "",
+        self, *, cwd: str = "/work", mcp_servers: list[dict[str, object]] | None = None
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"cwd": cwd, "mcpServers": mcp_servers or []}
-        if session_id:
-            params["sessionId"] = session_id
-        if handoff_brief:
-            params["handoffBrief"] = handoff_brief
-        return self.rpc("session/new", params)
+        return self.rpc("session/new", {"cwd": cwd, "mcpServers": mcp_servers or []})
 
     def prompt(
-        self, session_id: str, text: str, *, confirmation_ticket_id: str | None = None
+        self, session_id: str, text: str, *, handoff_brief: str = "",
+        confirmation_ticket_id: str | None = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}
+        blocks: list[dict[str, str]] = []
+        if handoff_brief:
+            blocks.append({"type": "text", "text": f"[Session Handoff Brief]\n{handoff_brief}"})
+        blocks.append({"type": "text", "text": text})
+        params: dict[str, Any] = {"sessionId": session_id, "prompt": blocks}
         if confirmation_ticket_id:
             params["confirmationTicketId"] = confirmation_ticket_id
-        return self.rpc("session/prompt", params)
+        chunks: list[str] = []
+        res = self.rpc("session/prompt", params, chunks=chunks)
+        if chunks and "reply" not in res:
+            res["reply"] = "".join(chunks)
+        return res
 
     def close(self) -> None:
         if self._proc.poll() is None:
@@ -260,15 +275,16 @@ def run_session_turn(
         )
         try:
             client.initialize()
-            created = client.new_session(
-                mcp_servers=[mcp_entry], session_id=session_id,
-                handoff_brief=str(sess.get("summary_brief") or ""),
-            )
-            peer_sid = str(created.get("sessionId") or session_id)
+            peer_sid = str(client.new_session(mcp_servers=[mcp_entry]).get("sessionId") or session_id)
             state.append_turn(session_id, "user", resolved.lane_id, message)
-            out = client.prompt(peer_sid, message, confirmation_ticket_id=confirmation_ticket_id)
-            reply = str(out.get("reply") or out.get("stopReason") or "")
-            state.append_turn(session_id, "assistant", resolved.lane_id, reply, out.get("tool_calls"))
+            out = client.prompt(
+                peer_sid, message, handoff_brief=str(sess.get("summary_brief") or ""),
+                confirmation_ticket_id=confirmation_ticket_id,
+            )
+            state.append_turn(
+                session_id, "assistant", resolved.lane_id,
+                str(out.get("reply") or ""), out.get("tool_calls"),
+            )
             return {"sessionId": session_id, "lane": resolved.lane_id, **out}
         finally:
             client.close()
@@ -283,10 +299,9 @@ def switch_session_lane(
 ) -> dict[str, Any]:
     """Validate target lane, persist compact handoff brief, and optionally verify ACP handshake."""
     resolved = router.resolve(target_tier_or_lane)
-    sess = state.update_session_lane(session_id, resolved.lane_id)
-    brief = str(sess["summary_brief"])
+    brief = state.build_handoff_brief(session_id)
     result: dict[str, Any] = {
-        "session_id": sess["session_id"], "active_lane": sess["active_lane"],
+        "session_id": session_id, "active_lane": resolved.lane_id,
         "lane_kind": resolved.kind, "handoff_brief": brief,
         "brief_bytes": len(brief.encode("utf-8")), "handshake_ok": False,
     }
@@ -300,11 +315,12 @@ def switch_session_lane(
         )
         try:
             init = client.initialize()
-            new_s = client.new_session(mcp_servers=[mcp_entry], session_id=session_id, handoff_brief=brief)
+            new_s = client.new_session(mcp_servers=[mcp_entry])
             result["handshake_ok"] = True
             result["peer_protocol_version"] = init.get("protocolVersion")
             result["peer_session_id"] = new_s.get("sessionId")
         finally:
             client.close()
             host.cleanup()
+    state.update_session_lane(session_id, resolved.lane_id)
     return result

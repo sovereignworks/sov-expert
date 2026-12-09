@@ -128,11 +128,11 @@ def test_router_defaults_and_strict_boolean_rejection(tmp_path: Path) -> None:
             )
         )
     ok_sub = RouterConfig(
-        enabled_subscriptions=("claude-acp",),
+        enabled_subscriptions=("sandbox-acp",),
         subscription_lanes={
-            "claude-acp": SubscriptionLaneConfig("claude-acp", "claude", ("/usr/bin/claude",))
+            "sandbox-acp": SubscriptionLaneConfig("sandbox-acp", "acp-stdio", ("/usr/bin/python3",))
         },
-        tiers={"fast-local": "local-default", "frontier-judge": "claude-acp"},
+        tiers={"fast-local": "local-default", "frontier-judge": "sandbox-acp"},
     )
     assert ok_sub.resolve("frontier-judge").kind == "subscription"
 

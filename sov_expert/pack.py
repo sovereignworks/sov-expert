@@ -118,8 +118,7 @@ def _check_immutability_and_hash(root: Path) -> str:
 
 
 def _load_skills(root: Path) -> dict[str, SkillEntry]:
-    skills_dir = root / "skills"
-    result: dict[str, SkillEntry] = {}
+    skills_dir, result = root / "skills", {}
     if not skills_dir.exists():
         return result
     if not skills_dir.is_dir():
@@ -137,12 +136,7 @@ def _load_skills(root: Path) -> dict[str, SkillEntry]:
             raise PackValidationError(f"{sf}: invalid skill name {name!r} for dir {child.name!r}")
         if not isinstance(desc, str) or not desc.strip():
             raise PackValidationError(f"{sf}: skill description must be non-empty")
-        result[name] = SkillEntry(
-            name=name,
-            description=desc.strip(),
-            path=sf,
-            sha256=hashlib.sha256(raw_bytes).hexdigest(),
-        )
+        result[name] = SkillEntry(name, desc.strip(), sf, hashlib.sha256(raw_bytes).hexdigest())
     return result
 
 

@@ -1,4 +1,4 @@
-"""bwrap-sandboxed vendor CLI ACP host: host-side Unix socket gateway + built-in tool lockdown."""
+"""bwrap-sandboxed ACP host: host-side Unix socket gateway + bidirectional stdio bridge."""
 
 from __future__ import annotations
 
@@ -17,34 +17,40 @@ SANDBOX_GATEWAY_SOCK = "/run/sov-gateway.sock"
 SANDBOX_BRIDGE_PATH = "/run/sov-mcp-bridge.py"
 SANDBOX_MCP_CFG_PATH = "/run/sov-mcp-config.json"
 
-_MCP_SOCKET_BRIDGE_SRC = f"""import socket, sys
+# Bidirectional non-blocking stdio <-> Unix-socket MCP bridge (handles notifications without deadlocking).
+_MCP_SOCKET_BRIDGE_SRC = f"""import socket, sys, threading
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect({SANDBOX_GATEWAY_SOCK!r})
-r, w = sock.makefile('r', encoding='utf-8'), sock.makefile('w', encoding='utf-8')
-for line in sys.stdin:
-    if line.strip():
-        w.write(line if line.endswith('\\n') else line + '\\n')
-        w.flush()
-        resp = r.readline()
-        if resp:
-            sys.stdout.write(resp)
-            sys.stdout.flush()
+def _in_to_sock():
+    try:
+        for line in sys.stdin.buffer:
+            if line.strip():
+                sock.sendall(line if line.endswith(b'\\n') else line + b'\\n')
+    finally:
+        try: sock.shutdown(socket.SHUT_WR)
+        except OSError: pass
+def _sock_to_out():
+    r = sock.makefile('rb')
+    for line in r:
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+t = threading.Thread(target=_in_to_sock, daemon=True)
+t.start()
+_sock_to_out()
+t.join(timeout=1)
 """
 
 
 class SandboxError(RuntimeError):
-    """Raised when sandbox isolation, mount allowlist, or lockdown profile checks fail."""
+    """Raised when sandbox isolation, mount allowlist, or verified profile checks fail."""
 
 
 def vendor_lockdown_args(vendor_profile: str, mcp_config_path: str) -> list[str]:
-    """Fail-closed verified CLI flags disabling built-in tools and pinning our MCP gateway."""
-    if vendor_profile == "claude":
-        return ["--restricted", "--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config_path]
-    if vendor_profile == "agy":
-        return ["--stdio", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"]
-    if vendor_profile == "acp-peer":
-        return ["--mcp-socket", SANDBOX_GATEWAY_SOCK]
-    raise SandboxError(f"Unsupported or unverified vendor_profile: {vendor_profile!r}")
+    """Fail-closed v1 profile registry (allows only verified 'acp-stdio')."""
+    _ = mcp_config_path
+    if vendor_profile == "acp-stdio":
+        return []
+    raise SandboxError(f"Unsupported or unverified vendor_profile {vendor_profile!r} (v1 allows 'acp-stdio')")
 
 
 def _validate_allowlisted_files(
@@ -117,21 +123,16 @@ class SandboxedAcpHost:
         os.chmod(td.name, 0o700)
         self._tmpdirs.append(td)
         root = Path(td.name)
-        sock_path, bridge_path, cfg_path = root / "gateway.sock", root / "mcp_bridge.py", root / "mcp.json"
-        self._servers.append(GatewayUnixServer(gateway, sock_path, session_id=session_id, lane=lane))
-        bridge_path.write_text(_MCP_SOCKET_BRIDGE_SRC, encoding="utf-8")
+        sock_p, bridge_p, cfg_p = root / "gateway.sock", root / "mcp_bridge.py", root / "mcp.json"
+        self._servers.append(GatewayUnixServer(gateway, sock_p, session_id=session_id, lane=lane))
+        bridge_p.write_text(_MCP_SOCKET_BRIDGE_SRC, encoding="utf-8")
         mcp_entry: dict[str, object] = {
-            "name": "sov-expert-gateway",
-            "command": "/usr/bin/python3",
-            "args": [SANDBOX_BRIDGE_PATH],
+            "name": "sov-expert-gateway", "command": "/usr/bin/python3",
+            "args": [SANDBOX_BRIDGE_PATH], "env": [],
         }
-        cfg_text = json.dumps({"mcpServers": {"sov-expert-gateway": mcp_entry}}, indent=2)
-        cfg_path.write_text(cfg_text, encoding="utf-8")
-        mounts = [
-            (sock_path, SANDBOX_GATEWAY_SOCK, True),
-            (bridge_path, SANDBOX_BRIDGE_PATH, False),
-            (cfg_path, SANDBOX_MCP_CFG_PATH, False),
-        ]
+        cfg_p.write_text(json.dumps({"mcpServers": {"sov-expert-gateway": mcp_entry}}), encoding="utf-8")
+        mounts = [(sock_p, SANDBOX_GATEWAY_SOCK, True), (bridge_p, SANDBOX_BRIDGE_PATH, False),
+                  (cfg_p, SANDBOX_MCP_CFG_PATH, False)]
         return root, mounts, mcp_entry
 
     def launch_subscription(
