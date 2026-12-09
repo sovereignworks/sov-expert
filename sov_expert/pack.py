@@ -1,0 +1,244 @@
+"""Immutable Expert Pack loader and validator (open SKILL.md format, <=8 KB index)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+MAX_INDEX_BYTES = 8192
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_VALID_ACTIONS = frozenset({"allow", "confirm", "deny"})
+_TOP_FORBIDDEN_STATE = frozenset({"memory", "transcripts", "audit.log", "state.db"})
+_FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm")
+BUILTIN_TOOL_NAMES = frozenset(
+    {"expert.load_skill", "expert.memory_search", "expert.memory_add", "expert.session_history"}
+)
+
+
+class PackValidationError(ValueError):
+    """Raised when an Expert Pack violates structural, size, or policy invariants."""
+
+
+@dataclass(frozen=True)
+class SkillEntry:
+    name: str
+    description: str
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ServerSpec:
+    name: str
+    command: tuple[str, ...]
+    env_allowlist: tuple[str, ...] = ()
+    cwd: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    server: str
+    data_class: str
+    description: str
+    input_schema: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PolicySpec:
+    default_action: str
+    audit_classes: frozenset[str]
+    rules: dict[str, str]
+    max_index_bytes: int = MAX_INDEX_BYTES
+
+
+@dataclass(frozen=True)
+class ExpertPack:
+    expert_id: str
+    root: Path
+    persona: str
+    skills: dict[str, SkillEntry]
+    servers: dict[str, ServerSpec]
+    tools: dict[str, ToolSpec]
+    policy: PolicySpec
+    index_text: str
+    index_bytes: int
+    pack_sha256: str
+
+    def load_skill_body(self, name: str) -> str:
+        entry = self.skills.get(name)
+        if entry is None:
+            raise KeyError(f"Unknown skill: {name}")
+        resolved = _assert_within_root(entry.path, self.root)
+        raw_bytes = resolved.read_bytes()
+        if hashlib.sha256(raw_bytes).hexdigest() != entry.sha256:
+            raise PackValidationError(f"Skill file mutated after load: {entry.name}")
+        _, body = _split_frontmatter(raw_bytes.decode("utf-8"), resolved)
+        return body.strip()
+
+
+def _assert_within_root(path: Path, root: Path) -> Path:
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise PackValidationError(f"Path escapes pack root via symlink: {path}") from exc
+    return resolved
+
+
+def _split_frontmatter(raw: str, path: Path) -> tuple[dict[str, Any], str]:
+    lines = raw.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        raise PackValidationError(f"{path}: SKILL.md must start with YAML frontmatter '---'")
+    end_idx = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end_idx is None:
+        raise PackValidationError(f"{path}: unclosed YAML frontmatter")
+    loaded = yaml.safe_load("".join(lines[1:end_idx]))
+    if not isinstance(loaded, dict):
+        raise PackValidationError(f"{path}: frontmatter must be a YAML mapping")
+    return loaded, "".join(lines[end_idx + 1 :])
+
+
+def _check_immutability_and_hash(root: Path) -> str:
+    h = hashlib.sha256()
+    for item in sorted(root.rglob("*")):
+        _assert_within_root(item, root)
+        rel = item.relative_to(root)
+        is_top_state = len(rel.parts) == 1 and rel.name in _TOP_FORBIDDEN_STATE
+        if is_top_state or item.name.endswith(_FORBIDDEN_SUFFIXES):
+            raise PackValidationError(f"Pack must be immutable config; forbidden runtime state: {rel}")
+        if item.is_file():
+            h.update(rel.as_posix().encode("utf-8") + b"\x00" + item.read_bytes() + b"\x00")
+    return h.hexdigest()
+
+
+def _load_skills(root: Path) -> dict[str, SkillEntry]:
+    skills_dir, result = root / "skills", {}
+    if not skills_dir.exists():
+        return result
+    if not skills_dir.is_dir():
+        raise PackValidationError("skills must be a directory")
+    for child in sorted(skills_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        sf = child / "SKILL.md"
+        if not sf.is_file():
+            raise PackValidationError(f"Skill directory missing SKILL.md: {child.name}")
+        raw_bytes = _assert_within_root(sf, root).read_bytes()
+        meta, _ = _split_frontmatter(raw_bytes.decode("utf-8"), sf)
+        name, desc = meta.get("name"), meta.get("description")
+        if not isinstance(name, str) or not _SLUG_RE.match(name) or name != child.name:
+            raise PackValidationError(f"{sf}: invalid skill name {name!r} for dir {child.name!r}")
+        if not isinstance(desc, str) or not desc.strip():
+            raise PackValidationError(f"{sf}: skill description must be non-empty")
+        result[name] = SkillEntry(name, desc.strip(), sf, hashlib.sha256(raw_bytes).hexdigest())
+    return result
+
+
+def _load_tools(root: Path) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec]]:
+    tp = root / "tools.yaml"
+    if not tp.is_file():
+        raise PackValidationError("Missing required tools.yaml")
+    raw = yaml.safe_load(tp.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise PackValidationError("tools.yaml must be a mapping")
+    servers: dict[str, ServerSpec] = {}
+    for sname, sdata in (raw.get("servers") or {}).items():
+        if not isinstance(sname, str) or not isinstance(sdata, dict):
+            raise PackValidationError(f"tools.yaml: invalid server {sname!r}")
+        cmd = sdata.get("command")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            raise PackValidationError(f"tools.yaml: server {sname!r} requires string list command")
+        env_allow = sdata.get("env_allowlist") or []
+        if not isinstance(env_allow, list) or not all(isinstance(x, str) for x in env_allow):
+            raise PackValidationError(f"tools.yaml: server {sname!r} env_allowlist must be strings")
+        cwd = sdata.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            raise PackValidationError(f"tools.yaml: server {sname!r} cwd must be a string")
+        servers[sname] = ServerSpec(sname, tuple(cmd), tuple(env_allow), cwd)
+
+    tools: dict[str, ToolSpec] = {}
+    for item in raw.get("tools") or []:
+        if not isinstance(item, dict):
+            raise PackValidationError("tools.yaml: tool entry must be a mapping")
+        tname, server = item.get("name"), item.get("server")
+        dc, desc = item.get("data_class"), item.get("description")
+        schema = item.get("input_schema") or {"type": "object", "properties": {}}
+        if not isinstance(tname, str) or not tname.strip() or tname in tools:
+            raise PackValidationError(f"tools.yaml: invalid or duplicate tool {tname!r}")
+        if not isinstance(server, str) or (server != "builtin" and server not in servers):
+            raise PackValidationError(f"tools.yaml: tool {tname!r} references unknown server")
+        if server == "builtin" and tname not in BUILTIN_TOOL_NAMES:
+            raise PackValidationError(f"tools.yaml: tool {tname!r} is not a real builtin tool")
+        if not isinstance(dc, str) or not dc.strip() or not isinstance(desc, str) or not desc.strip():
+            raise PackValidationError(f"tools.yaml: tool {tname!r} requires data_class and description")
+        if not isinstance(schema, dict):
+            raise PackValidationError(f"tools.yaml: tool {tname!r} input_schema must be a mapping")
+        tools[tname] = ToolSpec(tname, server, dc.strip(), desc.strip(), schema)
+    return servers, tools
+
+
+def _load_policy(root: Path) -> PolicySpec:
+    pp = root / "policy.yaml"
+    if not pp.is_file():
+        raise PackValidationError("Missing required policy.yaml")
+    raw = yaml.safe_load(pp.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise PackValidationError("policy.yaml must be a mapping")
+    default_action = raw.get("default_action", "deny")
+    if default_action not in ("deny", "confirm"):
+        raise PackValidationError("policy.yaml: default_action must be 'deny' or 'confirm'")
+    max_bytes = raw.get("max_index_bytes", MAX_INDEX_BYTES)
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or not (1 <= max_bytes <= MAX_INDEX_BYTES)
+    ):
+        raise PackValidationError(f"policy.yaml: max_index_bytes must be 1..{MAX_INDEX_BYTES}")
+    audit_raw = raw.get("audit_classes") or []
+    if not isinstance(audit_raw, list) or not all(isinstance(x, str) for x in audit_raw):
+        raise PackValidationError("policy.yaml: audit_classes must be a list of strings")
+    rules: dict[str, str] = {}
+    for k, v in (raw.get("rules") or {}).items():
+        if not isinstance(k, str) or not isinstance(v, str) or v not in _VALID_ACTIONS:
+            raise PackValidationError(f"policy.yaml: invalid rule {k!r}: {v!r}")
+        rules[k] = v
+    return PolicySpec(default_action, frozenset(audit_raw), rules, max_bytes)
+
+
+def load_pack(pack_dir: str | Path) -> ExpertPack:
+    """Load and validate an immutable Expert Pack directory."""
+    root = Path(pack_dir).resolve()
+    if not root.is_dir():
+        raise PackValidationError(f"Pack directory does not exist: {root}")
+    expert_id = root.name
+    if not _SLUG_RE.match(expert_id):
+        raise PackValidationError(f"Invalid expert directory slug: {expert_id!r}")
+    pack_sha = _check_immutability_and_hash(root)
+    persona_path = root / "persona.md"
+    if not persona_path.is_file():
+        raise PackValidationError("Missing required persona.md")
+    persona = persona_path.read_text(encoding="utf-8").strip()
+    if not persona:
+        raise PackValidationError("persona.md must not be empty")
+    skills = _load_skills(root)
+    servers, tools = _load_tools(root)
+    policy = _load_policy(root)
+    lines = [persona, "", "## Available Skills (load lazily via expert.load_skill)"]
+    lines.extend([f"- {s.name}: {s.description}" for s in skills.values()] or ["- (none)"])
+    lines.extend(["", "## Declared Tools"])
+    lines.extend([f"- {t.name} [{t.data_class}]: {t.description}" for t in tools.values()] or ["- (none)"])
+    index_text = "\n".join(lines).strip() + "\n"
+    index_bytes = len(index_text.encode("utf-8"))
+    if index_bytes > policy.max_index_bytes:
+        raise PackValidationError(
+            f"Initial pack index is {index_bytes} bytes, exceeding limit {policy.max_index_bytes}"
+        )
+    return ExpertPack(
+        expert_id, root, persona, skills, servers, tools, policy, index_text, index_bytes, pack_sha
+    )

@@ -1,0 +1,83 @@
+servers:
+  codex:
+    command: ["python3", "apps/codex_mcp.py"]
+    env_allowlist: ["CODEX_BASE_URL", "CODEX_USERNAME", "CODEX_PASSWORD"]
+
+tools:
+  - name: codex.list_stories
+    server: codex
+    data_class: manuscript_private
+    description: List stories and word-count summaries in The Infinite Codex.
+    input_schema:
+      type: object
+      properties: {}
+
+  - name: codex.get_story_tree
+    server: codex
+    data_class: manuscript_private
+    description: Read the full Act/Subsection/Scene tree and Unlinked Pile for a story.
+    input_schema:
+      type: object
+      properties:
+        story_id: {type: integer}
+      required: [story_id]
+
+  - name: codex.get_scene_prose
+    server: codex
+    data_class: manuscript_private
+    description: Read Scene and Sequel prose for a specific scene.
+    input_schema:
+      type: object
+      properties:
+        scene_id: {type: integer}
+      required: [scene_id]
+
+  - name: codex.preview_outline_switch
+    server: codex
+    data_class: manuscript_private
+    description: Non-destructively preview switching a story to a different outline framework.
+    input_schema:
+      type: object
+      properties:
+        story_id: {type: integer}
+        framework: {type: string}
+      required: [story_id, framework]
+
+  - name: codex.create_scene_draft
+    server: codex
+    data_class: manuscript_write
+    description: Propose and create a new Scene-Sequel card in a story (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        story_id: {type: integer}
+        title: {type: string}
+        act_id: {type: integer}
+        goal: {type: string}
+        conflict: {type: string}
+        disaster: {type: string}
+      required: [story_id, title]
+
+  - name: codex.update_scene_card
+    server: codex
+    data_class: manuscript_write
+    description: Update Scene-Sequel card metadata fields on an existing scene (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        story_id: {type: integer}
+        scene_id: {type: integer}
+        patch: {type: object}
+      required: [story_id, scene_id, patch]
+
+  - name: codex.apply_outline_switch
+    server: codex
+    data_class: manuscript_write
+    description: Apply a previewed non-destructive outline framework switch (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        story_id: {type: integer}
+        framework: {type: string}
+        expected_tree_version: {type: integer}
+      required: [story_id, framework, expected_tree_version]
