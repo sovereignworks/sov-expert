@@ -1,6 +1,7 @@
 servers:
   codex:
-    command: ["python3", "apps/codex_mcp.py"]
+    command: ["{python}", "apps/codex_mcp.py"]
+    cwd: "../.."
     env_allowlist: ["CODEX_BASE_URL", "CODEX_USERNAME", "CODEX_PASSWORD"]
 
 tools:

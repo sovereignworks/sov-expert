@@ -69,16 +69,14 @@ class LocalAcpAgent:
         if method == "initialize":
             return {
                 "protocolVersion": ACP_PROTOCOL_VERSION,
-                "agentInfo": {"name": "sov-expert-local", "version": "0.1.0"},
+                "agentInfo": {"name": "sov-expert-local", "version": "0.1.1"},
                 "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"stdio": True}},
             }
         if method == "session/new":
             sid = params.get("sessionId")
             sess = (
                 self.state.get_session(str(sid), expected_expert_id=self.pack.expert_id) if sid
-                else self.state.create_session(
-                    self.pack.expert_id, self.lane_id, pack_sha256=self.pack.pack_sha256
-                )
+                else self.state.create_session(self.pack.expert_id, self.lane_id, pack_sha256=self.pack.pack_sha256)
             )
             return {"sessionId": sess["session_id"]}
         if method == "session/prompt":
@@ -185,11 +183,9 @@ class AcpSubprocessClient:
         threading.Thread(target=drain_stderr, args=(proc.stderr, self._stderr_buf), daemon=True).start()
 
     def _reject_agent_request(self, req: dict[str, Any]) -> None:
-        if self._proc.stdin is None:
-            return
-        reply = jsonrpc_err(req.get("id"), -32601, f"Client denied agent request: {req.get('method')}")
-        self._proc.stdin.write((reply + "\n").encode("utf-8"))
-        self._proc.stdin.flush()
+        if self._proc.stdin is not None:
+            self._proc.stdin.write((jsonrpc_err(req.get("id"), -32601, "Client denied agent request") + "\n").encode())
+            self._proc.stdin.flush()
 
     def rpc(
         self, method: str, params: dict[str, Any] | None = None, *, chunks: list[str] | None = None
@@ -259,7 +255,6 @@ def run_session_turn(
     session_id: str, message: str, confirmation_ticket_id: str | None = None,
     ro_files: tuple[Path, ...] = (), allowed_ro_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
-    """Run one turn on whichever lane (local or sandboxed subscription) is active on the session."""
     sess = state.get_session(session_id, expected_expert_id=pack.expert_id)
     resolved = router.resolve(sess["active_lane"])
     if resolved.kind == "local" and resolved.local is not None:

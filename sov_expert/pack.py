@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ import yaml
 MAX_INDEX_BYTES = 8192
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _VALID_ACTIONS = frozenset({"allow", "confirm", "deny"})
+_ACTION_RANK = {"allow": 0, "confirm": 1, "deny": 2}
 _TOP_FORBIDDEN_STATE = frozenset({"memory", "transcripts", "audit.log", "state.db"})
 _FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm")
 BUILTIN_TOOL_NAMES = frozenset(
@@ -77,9 +79,11 @@ class ExpertPack:
         return self.pack_roots or (self.root,)
 
     def load_skill_body(self, name: str) -> str:
-        entry = self.skills.get(name)
-        if entry is None:
-            raise KeyError(f"Unknown skill: {name}")
+        if (entry := self.skills.get(name)) is None:
+            matches = [v for k, v in self.skills.items() if k.endswith(f"/{name}")]
+            if len(matches) != 1:
+                raise KeyError(f"{'Ambiguous' if matches else 'Unknown'} skill: {name}")
+            entry = matches[0]
         resolved = _assert_within_root(entry.path, entry.root)
         raw_bytes = resolved.read_bytes()
         if hashlib.sha256(raw_bytes).hexdigest() != entry.sha256:
@@ -90,10 +94,8 @@ class ExpertPack:
 
 def _assert_within_root(path: Path, root: Path) -> Path:
     resolved = path.resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise PackValidationError(f"Path escapes pack root via symlink: {path}") from exc
+    if not resolved.is_relative_to(root):
+        raise PackValidationError(f"Path escapes pack root via symlink: {path}")
     return resolved
 
 
@@ -129,9 +131,7 @@ def _load_skills(root: Path) -> dict[str, SkillEntry]:
         return result
     if not skills_dir.is_dir():
         raise PackValidationError("skills must be a directory")
-    for child in sorted(skills_dir.iterdir()):
-        if not child.is_dir():
-            continue
+    for child in sorted(c for c in skills_dir.iterdir() if c.is_dir()):
         sf = child / "SKILL.md"
         if not sf.is_file():
             raise PackValidationError(f"Skill directory missing SKILL.md: {child.name}")
@@ -161,7 +161,9 @@ def _load_tools(root: Path) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec]]
             raise PackValidationError(f"tools.yaml: invalid env_allowlist for {sname!r}")
         if cwd is not None and not isinstance(cwd, str):
             raise PackValidationError(f"tools.yaml: invalid cwd for {sname!r}")
-        servers[sname] = ServerSpec(sname, tuple(cmd), tuple(env_allow), cwd)
+        anchored_cwd = str((root / cwd).resolve()) if cwd is not None else str(root)
+        cmd0 = sys.executable if cmd[0] in ("python3", "{python}") else cmd[0]
+        servers[sname] = ServerSpec(sname, (cmd0, *cmd[1:]), tuple(env_allow), anchored_cwd)
     tools: dict[str, ToolSpec] = {}
     for item in raw.get("tools") or []:
         if not isinstance(item, dict):
@@ -202,41 +204,34 @@ def _load_policy(root: Path) -> PolicySpec:
     return PolicySpec(default_action, frozenset(audit_raw), rules, max_bytes)
 
 
-def load_pack(pack_dir: str | Path) -> ExpertPack:
-    """Load and validate an immutable Expert Pack directory."""
-    root = Path(pack_dir).resolve()
-    if not root.is_dir():
-        raise PackValidationError(f"Pack directory does not exist: {root}")
-    expert_id = root.name
-    if not _SLUG_RE.match(expert_id):
-        raise PackValidationError(f"Invalid expert directory slug: {expert_id!r}")
-    pack_sha = _check_immutability_and_hash(root)
-    persona_path = root / "persona.md"
-    if not persona_path.is_file():
-        raise PackValidationError("Missing required persona.md")
-    persona = persona_path.read_text(encoding="utf-8").strip()
-    if not persona:
-        raise PackValidationError("persona.md must not be empty")
-    skills = _load_skills(root)
-    servers, tools = _load_tools(root)
-    policy = _load_policy(root)
+def _render_index(persona: str, skills: dict[str, SkillEntry], tools: dict[str, ToolSpec]) -> str:
     lines = [persona, "", "## Available Skills (load lazily via expert.load_skill)"]
     lines.extend([f"- {s.name}: {s.description}" for s in skills.values()] or ["- (none)"])
     lines.extend(["", "## Declared Tools"])
     lines.extend([f"- {t.name} [{t.data_class}]: {t.description}" for t in tools.values()] or ["- (none)"])
-    index_text = "\n".join(lines).strip() + "\n"
-    index_bytes = len(index_text.encode("utf-8"))
-    if index_bytes > policy.max_index_bytes:
-        raise PackValidationError(
-            f"Initial pack index is {index_bytes} bytes, exceeding limit {policy.max_index_bytes}"
-        )
+    return "\n".join(lines).strip() + "\n"
+
+
+def load_pack(pack_dir: str | Path) -> ExpertPack:
+    """Load and validate an immutable Expert Pack directory."""
+    root = Path(pack_dir).resolve()
+    if not root.is_dir() or not _SLUG_RE.match(expert_id := root.name):
+        raise PackValidationError(f"Invalid or missing expert pack directory: {root}")
+    pack_sha = _check_immutability_and_hash(root)
+    pp = root / "persona.md"
+    if not pp.is_file() or not (persona := pp.read_text(encoding="utf-8").strip()):
+        raise PackValidationError("Missing or empty persona.md")
+    skills, (servers, tools), policy = _load_skills(root), _load_tools(root), _load_policy(root)
+    index_text = _render_index(persona, skills, tools)
+    if (index_bytes := len(index_text.encode())) > policy.max_index_bytes:
+        raise PackValidationError(f"Pack index {index_bytes} bytes, exceeding limit {policy.max_index_bytes}")
     return ExpertPack(
         expert_id, root, persona, skills, servers, tools, policy, index_text, index_bytes, pack_sha, (root,)
     )
 
 
 def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
-    """Compose 1+ immutable SOV App packs into a Mega-App pack with zero tool/server collisions."""
+    """Compose 1+ immutable SOV App packs into a Mega-App pack (most-restrictive builtin merge)."""
     if not pack_dirs:
         raise PackValidationError("At least one pack directory is required")
     packs = [load_pack(d) for d in pack_dirs]
@@ -244,7 +239,7 @@ def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
         return packs[0]
     seen_ids: set[str] = set()
     skills, servers, tools, rules, audit_classes = {}, {}, {}, {}, set()
-    personas, indices, h = [], [], hashlib.sha256()
+    personas, h = [], hashlib.sha256()
     for p in packs:
         if p.expert_id in seen_ids:
             raise PackValidationError(f"Duplicate expert pack in composition: {p.expert_id!r}")
@@ -254,20 +249,29 @@ def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
                 raise PackValidationError(f"Server collision across composed packs: {sname!r}")
             servers[sname] = sspec
         for tname, tspec in p.tools.items():
+            if tspec.server == "builtin" and tname in BUILTIN_TOOL_NAMES:
+                tools.setdefault(tname, tspec)
+                continue
             if tname in tools:
                 raise PackValidationError(f"Tool collision across composed packs: {tname!r}")
             tools[tname] = tspec
             rules[tname] = p.policy.rules.get(tname, p.policy.default_action)
+        for bname in BUILTIN_TOOL_NAMES:
+            if bname in p.policy.rules:
+                cand = p.policy.rules[bname]
+                prev = rules.get(bname)
+                if prev is None or _ACTION_RANK[cand] > _ACTION_RANK[prev]:
+                    rules[bname] = cand
         for sk_name, sk in p.skills.items():
             ns = f"{p.expert_id}/{sk_name}"
             skills[ns] = SkillEntry(ns, sk.description, sk.path, sk.sha256, sk.root)
         audit_classes.update(p.policy.audit_classes)
         personas.append(f"## Domain: {p.expert_id}\n{p.persona}")
-        indices.append(f"### App Pack: {p.expert_id}\n{p.index_text}")
         h.update(f"{p.expert_id}:{p.pack_sha256}\n".encode())
-    index_text = "\n\n".join(indices).strip() + "\n"
+    comp_persona = "\n\n".join(personas)
+    index_text = _render_index(comp_persona, skills, tools)
     policy = PolicySpec("deny", frozenset(audit_classes), rules, MAX_INDEX_BYTES * len(packs))
     return ExpertPack(
-        "+".join(p.expert_id for p in packs), packs[0].root, "\n\n".join(personas), skills, servers,
+        "+".join(p.expert_id for p in packs), packs[0].root, comp_persona, skills, servers,
         tools, policy, index_text, len(index_text.encode()), h.hexdigest(), tuple(p.root for p in packs),
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import socket
@@ -139,10 +140,7 @@ class PolicyGateway:
             return {"ok": False, "status": "DENIED", "error": f"Undeclared tool: {tool_name}"}
         action = self._action_for(tool_name)
         if action == "deny":
-            self._audit(
-                session_id, lane, tool_name, spec.data_class, "DENIED",
-                digest, detail="policy.yaml", scope=scope,
-            )
+            self._audit(session_id, lane, tool_name, spec.data_class, "DENIED", digest, detail="policy", scope=scope)
             return {"ok": False, "status": "DENIED", "error": f"Tool denied by policy: {tool_name}"}
         used_ticket: str | None = None
         if action == "confirm":
@@ -209,8 +207,11 @@ class PolicyGateway:
                     confirmation_ticket_id=str(ticket) if ticket else None,
                 )
             except Exception as exc:  # noqa: BLE001
+                err_scope = ""
+                with contextlib.suppress(Exception):
+                    err_scope = str(self.state.get_session(session_id).get("scope") or "")
                 self._audit(session_id, lane, str(params.get("name", "")), "gateway", "GATEWAY_ERROR",
-                            canonical_args(targs)[1], detail=str(exc)[:200])
+                            canonical_args(targs)[1], detail=str(exc)[:200], scope=err_scope)
                 return jsonrpc_err(req_id, -32603, "Gateway internal error")
             res = {
                 "content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}],

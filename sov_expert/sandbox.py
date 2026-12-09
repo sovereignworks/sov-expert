@@ -55,37 +55,34 @@ def vendor_lockdown_args(
     raise SandboxError(f"Unsupported or unverified vendor_profile {vendor_profile!r} (v1 allows 'acp-stdio')")
 
 
-def _validate_allowlisted_files(
-    ro_files: tuple[Path, ...], allowed_roots: tuple[Path, ...]
-) -> list[Path]:
+def _validate_allowlisted_files(ro_files: tuple[Path, ...], allowed_roots: tuple[Path, ...]) -> list[Path]:
     """Strict allowlist: only regular non-symlink files inside explicitly allowed roots."""
-    resolved_roots = tuple(r.resolve() for r in allowed_roots)
-    validated: list[Path] = []
+    roots = tuple(r.resolve() for r in allowed_roots)
+    out: list[Path] = []
     for raw in ro_files:
         p = Path(raw)
         if p.is_symlink() or not p.is_file():
             raise SandboxError(f"Sandbox ro_files must be regular non-symlink files: {p}")
         resolved = p.resolve()
-        if not any(resolved.is_relative_to(root) for root in resolved_roots):
+        if not any(resolved.is_relative_to(root) for root in roots):
             raise SandboxError(f"Refusing to mount host file outside allowed sandbox roots: {resolved}")
-        validated.append(resolved)
-    return validated
+        out.append(resolved)
+    return out
 
 
 def build_bwrap_argv(
-    command: tuple[str, ...], *, allow_network: bool = False, env_allowlist: tuple[str, ...] = (),
+    command: tuple[str, ...], *, env_allowlist: tuple[str, ...] = (),
     extra_env: dict[str, str] | None = None, ro_files: tuple[Path, ...] = (),
     allowed_ro_roots: tuple[Path, ...] = (), mount_pairs: tuple[tuple[Path, str, bool], ...] = (),
     bwrap_bin: str | None = None,
 ) -> list[str]:
-    """Build a locked-down bwrap argv: empty /work, no host HOME/secrets, strict allowlist."""
+    """Build locked-down bwrap argv: unconditional --unshare-net, empty /work, strict allowlist."""
     bwrap = bwrap_bin or shutil.which("bwrap")
     if not bwrap or not command:
         raise SandboxError("bwrap binary and non-empty command are required")
-    argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]
-    if not allow_network:
-        argv.append("--unshare-net")
-    for d in ("/usr", "/bin", "/lib", "/lib64") + (("/etc/ssl", "/etc/resolv.conf") if allow_network else ()):
+    argv = [bwrap, "--die-with-parent", "--new-session",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net"]
+    for d in ("/usr", "/bin", "/lib", "/lib64"):
         if Path(d).exists():
             argv.extend(["--ro-bind", d, d])
     argv.extend(["--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/work", "--chdir", "/work"])
@@ -137,24 +134,30 @@ class SandboxedAcpHost:
         if resolved.kind != "subscription" or resolved.subscription is None:
             raise SandboxError(f"Lane {lane_id!r} is not an enabled subscription lane")
         sub = resolved.subscription
-        sbx_root, mounts, mcp_entry = self._prepare_gateway_mounts(gateway, session_id=session_id, lane=sub.name)
-        extra_env: dict[str, str] = {}
-        if sub.allowed_egress_hosts:
-            egress_sock = sbx_root / "egress.sock"
-            self._servers.append(EgressAllowlistProxy(egress_sock, sub.allowed_egress_hosts))
-            mounts.append((egress_sock, SANDBOX_EGRESS_SOCK, True))
-            extra_env["SOV_EGRESS_SOCK"] = SANDBOX_EGRESS_SOCK
+        # Validate lockdown profile BEFORE starting any host sockets or tempdirs.
         lockdown = vendor_lockdown_args(sub.vendor_profile, SANDBOX_MCP_CFG_PATH, sub.command)
-        argv = build_bwrap_argv(
-            tuple(sub.command) + tuple(lockdown),
-            allow_network=(sub.allow_network and not sub.allowed_egress_hosts),
-            env_allowlist=sub.env_allowlist, extra_env=extra_env, ro_files=ro_files,
-            allowed_ro_roots=(sbx_root,) + allowed_ro_roots, mount_pairs=tuple(mounts),
-        )
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
-        )
-        return AcpSubprocessClient(proc), mcp_entry
+        try:
+            sbx_root, mounts, mcp_entry = self._prepare_gateway_mounts(
+                gateway, session_id=session_id, lane=sub.name
+            )
+            extra_env: dict[str, str] = {}
+            if sub.allowed_egress_hosts:
+                egress_sock = sbx_root / "egress.sock"
+                self._servers.append(EgressAllowlistProxy(egress_sock, sub.allowed_egress_hosts))
+                mounts.append((egress_sock, SANDBOX_EGRESS_SOCK, True))
+                extra_env["SOV_EGRESS_SOCK"] = SANDBOX_EGRESS_SOCK
+            argv = build_bwrap_argv(
+                tuple(sub.command) + tuple(lockdown),
+                env_allowlist=sub.env_allowlist, extra_env=extra_env, ro_files=ro_files,
+                allowed_ro_roots=(sbx_root,) + allowed_ro_roots, mount_pairs=tuple(mounts),
+            )
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+            )
+            return AcpSubprocessClient(proc), mcp_entry
+        except Exception:
+            self.cleanup()
+            raise
 
     def cleanup(self) -> None:
         for srv in self._servers:

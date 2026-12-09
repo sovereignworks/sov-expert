@@ -48,17 +48,15 @@ class UnixSocketServer:
         with contextlib.suppress(OSError):
             self._sock.close()
         self._thread.join(timeout=2)
-        if self.sock_path.exists():
-            with contextlib.suppress(OSError):
-                self.sock_path.unlink()
+        with contextlib.suppress(OSError):
+            self.sock_path.unlink(missing_ok=True)
 
 
 def drain_stderr(stream: IO[bytes] | None, buf: deque[str]) -> None:
-    if stream is None:
-        return
-    with contextlib.suppress(Exception):
-        for raw in stream:
-            buf.append(raw.decode("utf-8", errors="replace").rstrip())
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            for raw in stream:
+                buf.append(raw.decode("utf-8", errors="replace").rstrip())
 
 
 def close_subprocess(proc: subprocess.Popen[bytes] | None) -> None:
@@ -103,8 +101,7 @@ def read_jsonrpc_response(
     """Read JSON-RPC response matching expected_id (no 'method'), collecting ACP text chunks."""
     end = time.monotonic() + timeout_s
     while True:
-        nl = rbuf.find(b"\n")
-        if nl != -1:
+        if (nl := rbuf.find(b"\n")) != -1:
             raw = bytes(rbuf[:nl]).decode("utf-8", errors="replace").strip()
             del rbuf[: nl + 1]
             if not raw:
@@ -120,22 +117,20 @@ def read_jsonrpc_response(
                     on_agent_request(msg)
                 elif chunks is not None and msg.get("method") == "session/update":
                     upd = (msg.get("params") or {}).get("update") or {}
-                    if upd.get("sessionUpdate") == "agent_message_chunk":
-                        txt = (upd.get("content") or {}).get("text")
-                        if isinstance(txt, str):
-                            chunks.append(txt)
+                    if upd.get("sessionUpdate") == "agent_message_chunk" and isinstance(
+                        txt := (upd.get("content") or {}).get("text"), str
+                    ):
+                        chunks.append(txt)
                 continue
             if msg.get("id") == expected_id:
                 if "error" in msg:
                     raise RuntimeError(f"JSON-RPC error: {msg['error']}")
                 return dict(msg.get("result") or {})
             continue
-        rem = end - time.monotonic()
-        if rem <= 0:
+        if (rem := end - time.monotonic()) <= 0:
             raise TimeoutError(f"JSON-RPC timeout after {timeout_s}s: {'; '.join(stderr_buf)}")
         if select.select([fd], [], [], rem)[0]:
-            chunk = os.read(fd, 4096)
-            if not chunk:
+            if not (chunk := os.read(fd, 4096)):
                 raise RuntimeError(f"Peer closed stdout: {'; '.join(stderr_buf)}")
             rbuf.extend(chunk)
 

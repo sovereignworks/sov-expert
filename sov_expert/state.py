@@ -103,21 +103,41 @@ class StateStore:
         self, db_path: str | Path, pack_root: Path | None = None, pack_roots: Sequence[Path] = ()
     ) -> None:
         self.db_path = Path(db_path)
-        roots = list(pack_roots) + ([pack_root] if pack_root is not None else [])
-        assert_outside_packs(self.db_path, roots)
+        assert_outside_packs(self.db_path, [*pack_roots, *([pack_root] if pack_root is not None else [])])
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_v1_if_needed()
 
-    def close(self) -> None:
-        self._conn.close()
+    def _migrate_v1_if_needed(self) -> None:
+        cols = lambda t: {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
+        with self._conn:
+            for tbl in ("sessions", "audit_log"):
+                if "scope" not in cols(tbl):
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+            if "scope" not in cols("memories"):
+                self._conn.executescript(
+                    "DROP TRIGGER IF EXISTS memories_ai; DROP TRIGGER IF EXISTS memories_ad;"
+                    "DROP TRIGGER IF EXISTS memories_au; ALTER TABLE memories RENAME TO memories_v1;"
+                    + _SCHEMA_SQL
+                    + "INSERT INTO memories(id, expert_id, scope, key, content, tags, created_at, updated_at)"
+                    " SELECT id, expert_id, '', key, content, tags, created_at, updated_at FROM memories_v1;"
+                    "DROP TABLE memories_v1; INSERT INTO memories_fts(memories_fts) VALUES('rebuild');"
+                )
 
     def __enter__(self) -> StateStore:
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.close()
+        self._conn.close()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def tail_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def add_memory(
         self, expert_id: str, key: str, content: str, tags: str = "", *, scope: str = ""
@@ -249,10 +269,6 @@ class StateStore:
             )
             return int(cur.lastrowid or 0)
 
-    def tail_audit(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in reversed(rows)]
-
     def create_confirmation(
         self, *, expert_id: str, session_id: str, tool_name: str,
         args_json: str, args_sha256: str, summary: str, ttl_s: int = DEFAULT_TICKET_TTL_S,
@@ -293,10 +309,12 @@ class StateStore:
             if cur.rowcount != 1:
                 raise StateError(f"Ticket {ticket_id} is not pending, expired, or missing")
             row = self._conn.execute("SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)).fetchone()
+            srow = self._conn.execute("SELECT scope FROM sessions WHERE session_id=?", (row["session_id"],)).fetchone()
+            scope = str(srow["scope"]) if srow is not None else ""
             self._conn.execute(
                 "INSERT INTO audit_log(ts, expert_id, scope, session_id, lane, tool_name, data_class, "
-                "decision, args_sha256, ticket_id, detail) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (now, row["expert_id"], row["session_id"], f"human:{resolved_by.strip()}",
+                "decision, args_sha256, ticket_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (now, row["expert_id"], scope, row["session_id"], f"human:{resolved_by.strip()}",
                  row["tool_name"], "confirmation", f"CONFIRMATION_{decision.upper()}",
                  row["args_sha256"], ticket_id, note.strip()),
             )

@@ -45,15 +45,14 @@ class SubscriptionLaneConfig:
     env_allowlist: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        _require_bool(self.allow_network, f"subscription_lanes.{self.name}.allow_network")
+        if _require_bool(self.allow_network, f"subscription_lanes.{self.name}.allow_network"):
+            raise ConfigError(f"{self.name}.allow_network=true is forbidden; use allowed_egress_hosts")
         if not self.vendor_profile.strip():
             raise ConfigError(f"subscription_lanes.{self.name}.vendor_profile is required")
 
 
 @dataclass(frozen=True)
 class ApiCheapSlotConfig:
-    """Blank disabled-by-default paid API slot; requires Mark's explicit word to enable."""
-
     enabled: bool = False
     approved_by_mark: bool = False
     provider: str = ""
@@ -79,9 +78,7 @@ class RouterConfig:
     default_tier: str = "fast-local"
     allow_background_polling: bool = False
     enabled_subscriptions: tuple[str, ...] = ()
-    local_lanes: dict[str, LocalBrokerConfig] = field(
-        default_factory=lambda: {"local-default": LocalBrokerConfig()}
-    )
+    local_lanes: dict[str, LocalBrokerConfig] = field(default_factory=lambda: {"local-default": LocalBrokerConfig()})
     subscription_lanes: dict[str, SubscriptionLaneConfig] = field(default_factory=dict)
     tiers: dict[str, str] = field(default_factory=lambda: {"fast-local": "local-default"})
     api_cheap: ApiCheapSlotConfig = field(default_factory=ApiCheapSlotConfig)
@@ -102,10 +99,9 @@ class RouterConfig:
                 raise ConfigError(f"tiers.{tier} references undefined lane: {target!r}")
 
     def resolve(self, tier_or_lane: str | None = None) -> ResolvedLane:
-        target = tier_or_lane or self.default_tier
-        lane_id = self.tiers.get(target, target)
+        lane_id = self.tiers.get(target := tier_or_lane or self.default_tier, target)
         if lane_id == "api-cheap":
-            if not self.api_cheap.enabled or not self.api_cheap.approved_by_mark:
+            if not (self.api_cheap.enabled and self.api_cheap.approved_by_mark):
                 raise SpendingApprovalRequiredError("api-cheap is disabled without Mark's approval")
             return ResolvedLane("api-cheap", "api-cheap", api_cheap=self.api_cheap)
         if lane_id in self.local_lanes:
@@ -119,20 +115,15 @@ class RouterConfig:
 
 def load_router_config(path: str | Path | None) -> RouterConfig:
     """Load router configuration YAML with strict boolean validation."""
-    if path is None:
-        return RouterConfig()
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if raw is None:
+    if path is None or (raw := yaml.safe_load(Path(path).read_text(encoding="utf-8"))) is None:
         return RouterConfig()
     if not isinstance(raw, dict):
         raise ConfigError("Router config must be a YAML mapping")
     if _require_bool(raw.get("allow_background_polling", False), "allow_background_polling"):
         raise ConfigError("allow_background_polling must be false")
-
     enabled_subs = raw.get("enabled_subscriptions") or []
     if not isinstance(enabled_subs, list) or not all(isinstance(x, str) for x in enabled_subs):
         raise ConfigError("enabled_subscriptions must be a list of lane names")
-
     local_lanes = {
         str(k): LocalBrokerConfig(
             base_url=str(v.get("base_url", "http://127.0.0.1:8080")),
@@ -140,29 +131,26 @@ def load_router_config(path: str | Path | None) -> RouterConfig:
             timeout_s=float(v.get("timeout_s", 60.0)),
             max_tool_steps=int(v.get("max_tool_steps", 6)),
         )
-        for k, v in (raw.get("local_lanes") or {"local-default": {}}).items()
-        if isinstance(v, dict)
+        for k, v in (raw.get("local_lanes") or {"local-default": {}}).items() if isinstance(v, dict)
     }
-
     sub_lanes: dict[str, SubscriptionLaneConfig] = {}
     for sname, sdata in (raw.get("subscription_lanes") or {}).items():
         if not isinstance(sdata, dict):
             raise ConfigError(f"Invalid subscription lane {sname!r}")
         cmd, vp = sdata.get("command") or [], sdata.get("vendor_profile")
-        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        egress = sdata.get("allowed_egress_hosts") or []
+        if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
             raise ConfigError(f"Subscription lane {sname!r} requires a non-empty command list")
         if not isinstance(vp, str) or not vp.strip():
             raise ConfigError(f"Subscription lane {sname!r} requires an explicit vendor_profile")
-        egress_raw = sdata.get("allowed_egress_hosts") or []
-        if not isinstance(egress_raw, list) or not all(isinstance(x, str) for x in egress_raw):
-            raise ConfigError(f"Subscription lane {sname!r} allowed_egress_hosts must be string list")
+        if not isinstance(egress, list) or not all(isinstance(x, str) for x in egress):
+            raise ConfigError(f"Subscription lane {sname!r} allowed_egress_hosts must be strings")
         sub_lanes[str(sname)] = SubscriptionLaneConfig(
             name=str(sname), vendor_profile=vp.strip(), command=tuple(cmd),
             allow_network=_require_bool(sdata.get("allow_network", False), f"{sname}.allow_network"),
-            allowed_egress_hosts=tuple(x.strip().lower() for x in egress_raw if x.strip()),
+            allowed_egress_hosts=tuple(x.strip().lower() for x in egress if x.strip()),
             env_allowlist=tuple(str(x) for x in (sdata.get("env_allowlist") or [])),
         )
-
     tiers_raw: dict[str, Any] = raw.get("tiers") or {"fast-local": next(iter(local_lanes))}
     cheap = raw.get("api_cheap") or {}
     if not isinstance(cheap, dict):

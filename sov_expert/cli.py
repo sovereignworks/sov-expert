@@ -171,10 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except Exception as exc:  # noqa: BLE001
-        if getattr(args, "as_json", False):
-            print(json.dumps({"ok": False, "error": str(exc)}))
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.as_json else f"ERROR: {exc}",
+              file=sys.stdout if args.as_json else sys.stderr)
         return 1
 
 

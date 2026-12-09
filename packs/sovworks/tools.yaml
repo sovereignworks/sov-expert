@@ -1,6 +1,7 @@
 servers:
   sovworks:
-    command: ["python3", "apps/sovworks_mcp.py"]
+    command: ["{python}", "apps/sovworks_mcp.py"]
+    cwd: "../.."
     env_allowlist: ["SOV_CONTROL_URL", "SOV_CONTROL_TOKEN"]
 
 tools:

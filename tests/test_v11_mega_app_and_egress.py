@@ -5,17 +5,18 @@ from __future__ import annotations
 import http.server
 import json
 import socket
+import sqlite3
 import threading
 from pathlib import Path
 
 import pytest
 
 from sov_expert.acp import run_session_turn
-from sov_expert.config import RouterConfig, SubscriptionLaneConfig
+from sov_expert.config import ConfigError, RouterConfig, SubscriptionLaneConfig
 from sov_expert.egress import EgressAllowlistProxy, is_public_ip
 from sov_expert.gateway import PolicyGateway
 from sov_expert.pack import PackValidationError, compose_packs
-from sov_expert.sandbox import SandboxError, vendor_lockdown_args
+from sov_expert.sandbox import SandboxedAcpHost, SandboxError, build_bwrap_argv, vendor_lockdown_args
 from sov_expert.state import StateError, StateStore, scope_ancestors
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -61,7 +62,10 @@ def test_mega_app_multi_pack_composition_and_collision_rejection(tmp_path: Path)
     assert "codex.list_stories" in mega.tools and "sovworks.list_programs" in mega.tools
     assert "codex-sage/swain-scene-sequel" in mega.skills
     assert "sovworks/poteto-governance" in mega.skills
+    # Composite index advertises namespaced skill names AND both qualified & unambiguous bare load!
+    assert "- sovworks/poteto-governance:" in mega.index_text
     assert "Poteto Principles" in mega.load_skill_body("sovworks/poteto-governance")
+    assert "Poteto Principles" in mega.load_skill_body("poteto-governance")
     assert mega.policy.rules["codex.create_scene_draft"] == "confirm"
     assert mega.policy.rules["sovworks.request_sprint_approval"] == "confirm"
 
@@ -86,6 +90,63 @@ def test_mega_app_multi_pack_composition_and_collision_rejection(tmp_path: Path)
         (p / "policy.yaml").write_text("default_action: deny\nrules:\n  shared.tool: allow\n", encoding="utf-8")
     with pytest.raises(PackValidationError, match="Tool collision"):
         compose_packs([p_a, p_b])
+
+    # Builtin tools across multiple packs DO compose and merge via most-restrictive-wins!
+    b1, b2 = tmp_path / "b-one", tmp_path / "b-two"
+    for p, mem_rule in ((b1, "allow"), (b2, "confirm")):
+        p.mkdir()
+        (p / "persona.md").write_text("Persona", encoding="utf-8")
+        (p / "tools.yaml").write_text(
+            "servers: {}\ntools:\n"
+            "  - {name: expert.memory_add, server: builtin, data_class: m, description: add}\n",
+            encoding="utf-8",
+        )
+        (p / "policy.yaml").write_text(
+            f"default_action: deny\nrules:\n  expert.memory_add: {mem_rule}\n", encoding="utf-8"
+        )
+    bcomp = compose_packs([b1, b2])
+    assert bcomp.policy.rules["expert.memory_add"] == "confirm"
+
+
+def test_v1_database_migrates_cleanly_to_v11_with_scoped_audit_on_approval(tmp_path: Path) -> None:
+    """Create a real 0.1.0 schema DB (no scope columns), open with StateStore, verify lossless migration."""
+    db_p = tmp_path / "v1_legacy.db"
+    conn = sqlite3.connect(str(db_p))
+    conn.executescript(
+        "CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, expert_id TEXT NOT NULL,"
+        " key TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(expert_id, key));"
+        "CREATE VIRTUAL TABLE memories_fts USING fts5(key, content, tags, content='memories', content_rowid='id');"
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, expert_id TEXT NOT NULL, active_lane TEXT NOT NULL,"
+        " pack_sha256 TEXT NOT NULL DEFAULT '', summary_brief TEXT NOT NULL DEFAULT '',"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+        "CREATE TABLE transcripts (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " session_id TEXT NOT NULL, role TEXT NOT NULL, lane TEXT NOT NULL, content TEXT NOT NULL,"
+        " tool_calls_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);"
+        "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, expert_id TEXT NOT NULL,"
+        " session_id TEXT NOT NULL, lane TEXT NOT NULL, tool_name TEXT NOT NULL, data_class TEXT NOT NULL,"
+        " decision TEXT NOT NULL, args_sha256 TEXT NOT NULL, ticket_id TEXT, detail TEXT NOT NULL DEFAULT '');"
+        "CREATE TABLE confirmations (ticket_id TEXT PRIMARY KEY, expert_id TEXT NOT NULL, session_id TEXT NOT NULL,"
+        " tool_name TEXT NOT NULL, args_json TEXT NOT NULL, args_sha256 TEXT NOT NULL, summary TEXT NOT NULL,"
+        " status TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,"
+        " resolved_at TEXT, resolved_by TEXT, note TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO memories(expert_id, key, content, tags, created_at, updated_at)"
+        " VALUES ('codex-sage', 'legacy', 'Legacy airship fact', 'v1', '2026-01-01', '2026-01-01');"
+    )
+    conn.commit()
+    conn.close()
+
+    pack = compose_packs([REPO_ROOT / "packs" / "codex-sage"])
+    with StateStore(db_p, pack_roots=pack.all_roots()) as st:
+        assert len(st.search_memory("codex-sage", "airship", scope="book:42")) == 1
+        sid = st.create_session("codex-sage", "local-default", scope="book:42")["session_id"]
+        gw = PolicyGateway(pack, st)
+        gated = gw.call_tool(
+            "codex.create_scene_draft", {"story_id": 1, "title": "Scoped"}, session_id=sid, lane="local"
+        )
+        st.resolve_confirmation(gated["ticket_id"], "approved", resolved_by="mark")
+        app_rows = [e for e in st.tail_audit(10) if e["decision"] == "CONFIRMATION_APPROVED"]
+        assert len(app_rows) == 1 and app_rows[0]["scope"] == "book:42"
 
 
 def test_egress_allowlist_proxy_blocks_lan_rebinding_and_pumps_allowed_https(tmp_path: Path) -> None:
@@ -149,46 +210,79 @@ def test_egress_allowlist_proxy_blocks_lan_rebinding_and_pumps_allowed_https(tmp
         echo_srv.close()
 
 
-def test_bwrap_egress_socket_mounted_under_unshare_net_and_vendor_bin_rejected(tmp_path: Path) -> None:
+def test_bwrap_unconditional_unshare_net_cleanup_on_failure_and_egress(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="allow_network=true is forbidden"):
+        SubscriptionLaneConfig("bad", "acp-stdio", ("/usr/bin/python3",), allow_network=True)
+    assert "--unshare-net" in build_bwrap_argv(("/bin/true",))
+
     with pytest.raises(SandboxError, match="vendor binary"):
         vendor_lockdown_args("acp-stdio", "/run/sov-mcp-config.json", ("/usr/bin/claude",))
+
+    # Failed launch_subscription MUST leak zero sockets or tempdirs!
+    bad_router = RouterConfig(
+        enabled_subscriptions=("bad-sub",),
+        subscription_lanes={"bad-sub": SubscriptionLaneConfig("bad-sub", "acp-stdio", ("/usr/bin/claude",))},
+        tiers={"fast-local": "local-default", "frontier-judge": "bad-sub"},
+    )
+    pack = compose_packs([REPO_ROOT / "packs" / "codex-sage"])
+    with StateStore(tmp_path / "leakcheck.db", pack_roots=pack.all_roots()) as st:
+        sid = st.create_session(pack.expert_id, "bad-sub")["session_id"]
+        gw = PolicyGateway(pack, st)
+        host = SandboxedAcpHost(bad_router)
+        with pytest.raises(SandboxError):
+            host.launch_subscription("bad-sub", gateway=gw, session_id=sid)
+        assert host._servers == [] and host._tmpdirs == []
+
+    # Host loopback listener MUST be unreachable directly from inside bwrap (--unshare-net)!
+    host_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    host_srv.bind(("127.0.0.1", 0))
+    host_srv.listen(2)
+    host_port = host_srv.getsockname()[1]
 
     peer = tmp_path / "egress_peer.py"
     peer.write_text(
         "import json, os, socket, sys\n"
+        f"HOST_PORT = {host_port}\n"
         "for line in sys.stdin:\n"
         "    req = json.loads(line); m, rid = req['method'], req['id']\n"
         "    if m == 'initialize': res = {'protocolVersion': 1}\n"
         "    elif m == 'session/new': res = {'sessionId': 'e1'}\n"
         "    elif m == 'session/prompt':\n"
+        "        try:\n"
+        "            socket.create_connection(('127.0.0.1', HOST_PORT), timeout=1).close()\n"
+        "            direct_blocked = False\n"
+        "        except OSError:\n"
+        "            direct_blocked = True\n"
         "        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
         "            s.connect(os.environ['SOV_EGRESS_SOCK'])\n"
         "            s.sendall(b'CONNECT sov-apps:8091 HTTP/1.1\\r\\n\\r\\n')\n"
-        "            resp = s.recv(512).decode('latin-1')\n"
-        "        res = {'stopReason': 'end_turn', 'reply': resp.splitlines()[0]}\n"
+        "            resp = s.recv(512).decode('latin-1').splitlines()[0]\n"
+        "        res = {'stopReason': 'end_turn', 'reply': f'{direct_blocked}|{resp}'}\n"
         "    else: res = {'ok': True}\n"
         "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res}) + '\\n'); sys.stdout.flush()\n",
         encoding="utf-8",
     )
-    pack = compose_packs([REPO_ROOT / "packs" / "codex-sage"])
     router = RouterConfig(
         enabled_subscriptions=("egress-peer",),
         subscription_lanes={
             "egress-peer": SubscriptionLaneConfig(
                 "egress-peer", "acp-stdio", ("/usr/bin/python3", str(peer)),
-                allow_network=False, allowed_egress_hosts=("api.anthropic.com",),
+                allowed_egress_hosts=("api.anthropic.com",),
             )
         },
         tiers={"fast-local": "local-default", "frontier-judge": "egress-peer"},
     )
-    with StateStore(tmp_path / "st.db", pack_roots=pack.all_roots()) as st:
-        sid = st.create_session(pack.expert_id, "egress-peer")["session_id"]
-        gw = PolicyGateway(pack, st)
-        out = run_session_turn(
-            pack=pack, state=st, gateway=gw, router=router, session_id=sid,
-            message="test egress", ro_files=(peer,), allowed_ro_roots=(tmp_path,),
-        )
-        assert "403 Forbidden" in out["reply"]
+    try:
+        with StateStore(tmp_path / "st.db", pack_roots=pack.all_roots()) as st:
+            sid = st.create_session(pack.expert_id, "egress-peer")["session_id"]
+            gw = PolicyGateway(pack, st)
+            out = run_session_turn(
+                pack=pack, state=st, gateway=gw, router=router, session_id=sid,
+                message="test egress", ro_files=(peer,), allowed_ro_roots=(tmp_path,),
+            )
+            assert out["reply"].startswith("True|") and "403 Forbidden" in out["reply"]
+    finally:
+        host_srv.close()
 
 
 def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -219,7 +313,8 @@ def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: 
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setenv("SOV_CONTROL_URL", f"http://127.0.0.1:{srv.server_address[1]}")
     monkeypatch.setenv("SOV_CONTROL_TOKEN", "test-ctl-tok")
-    monkeypatch.chdir(REPO_ROOT)
+    # Run from tmp_path (OUTSIDE repo root!) to prove anchored cwd prevents CWD hijacking!
+    monkeypatch.chdir(tmp_path)
 
     pack = compose_packs([REPO_ROOT / "packs" / "sovworks"])
     with StateStore(tmp_path / "sw.db", pack_roots=pack.all_roots()) as st:

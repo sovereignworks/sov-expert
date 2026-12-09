@@ -6,8 +6,14 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, TextIO
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked", headers, fp)
 
 _ALLOWED_TOOLS = frozenset({
     "list_programs",
@@ -24,8 +30,12 @@ class SovControlBridge:
     """HTTP JSON-RPC 2.0 client for sov-control /mcp (zero direct DB access)."""
 
     def __init__(self, base_url: str, *, token: str = "", timeout_s: float = 20.0) -> None:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"SOV_CONTROL_URL must be http(s): {base_url!r}")
         self.endpoint = base_url.rstrip("/") + "/mcp"
         self.token, self.timeout_s = token, timeout_s
+        self._opener = urllib.request.build_opener(_NoRedirect())
         self._req_id = 0
 
     def call(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -46,7 +56,7 @@ class SovControlBridge:
             self.endpoint, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             msg = exc.read().decode("utf-8", errors="replace")[:200]
@@ -77,8 +87,10 @@ def serve_stdio(bridge: SovControlBridge, *, stdin: TextIO = sys.stdin, stdout: 
             continue
         if not isinstance(req, dict) or req.get("id") is None:
             continue
-        req_id, method, params = req["id"], str(req.get("method", "")), dict(req.get("params") or {})
+        req_id, method = req["id"], str(req.get("method", ""))
         try:
+            raw_p = req.get("params")
+            params = raw_p if isinstance(raw_p, dict) else {}
             if method == "initialize":
                 res: dict[str, Any] = {
                     "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
