@@ -25,13 +25,13 @@ _BUILTIN_TOOLS: dict[str, ToolSpec] = {
     ),
     "expert.memory_search": ToolSpec(
         "expert.memory_search", "builtin", "expert_memory", "Full-text search stored memories.",
-        {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
-         "required": ["query"]},
+        {"type": "object", "required": ["query"],
+         "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}},
     ),
     "expert.memory_add": ToolSpec(
         "expert.memory_add", "builtin", "expert_memory", "Store or update a keyed memory note.",
-        {"type": "object", "properties": {"key": {"type": "string"}, "content": {"type": "string"},
-         "tags": {"type": "string"}}, "required": ["key", "content"]},
+        {"type": "object", "required": ["key", "content"],
+         "properties": {"key": {"type": "string"}, "content": {"type": "string"}, "tags": {"type": "string"}}},
     ),
     "expert.session_history": ToolSpec(
         "expert.session_history", "builtin", "expert_memory", "Fetch recent turns for active session.",
@@ -122,8 +122,7 @@ class PolicyGateway:
     ) -> dict[str, Any]:
         with self._lock:
             return self._call_locked(
-                tool_name, args, session_id=session_id, lane=lane,
-                confirmation_ticket_id=confirmation_ticket_id,
+                tool_name, args, session_id=session_id, lane=lane, confirmation_ticket_id=confirmation_ticket_id
             )
 
     def _call_locked(

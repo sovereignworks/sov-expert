@@ -24,8 +24,7 @@ class UnixSocketServer:
     def __init__(self, sock_path: Path, handler: Callable[[socket.socket], None], backlog: int = 16) -> None:
         self.sock_path, self._handler, self._stop = sock_path, handler, threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        if sock_path.exists():
-            sock_path.unlink()
+        sock_path.unlink(missing_ok=True)
         self._sock.bind(str(sock_path))
         os.chmod(sock_path, 0o600)
         self._sock.listen(backlog)

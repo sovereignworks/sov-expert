@@ -103,11 +103,9 @@ def _split_frontmatter(raw: str, path: Path) -> tuple[dict[str, Any], str]:
     lines = raw.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise PackValidationError(f"{path}: SKILL.md must start with YAML frontmatter '---'")
-    end_idx = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
-    if end_idx is None:
+    if (end_idx := next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)) is None:
         raise PackValidationError(f"{path}: unclosed YAML frontmatter")
-    loaded = yaml.safe_load("".join(lines[1:end_idx]))
-    if not isinstance(loaded, dict):
+    if not isinstance(loaded := yaml.safe_load("".join(lines[1:end_idx])), dict):
         raise PackValidationError(f"{path}: frontmatter must be a YAML mapping")
     return loaded, "".join(lines[end_idx + 1 :])
 
@@ -257,8 +255,8 @@ def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
             tools[tname] = tspec
             rules[tname] = p.policy.rules.get(tname, p.policy.default_action)
         for bname in BUILTIN_TOOL_NAMES:
-            if bname in p.policy.rules:
-                cand = p.policy.rules[bname]
+            if bname in p.policy.rules or bname in p.tools:
+                cand = p.policy.rules.get(bname, p.policy.default_action)
                 prev = rules.get(bname)
                 if prev is None or _ACTION_RANK[cand] > _ACTION_RANK[prev]:
                     rules[bname] = cand

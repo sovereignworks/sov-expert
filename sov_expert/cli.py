@@ -74,13 +74,12 @@ def _run(args: argparse.Namespace) -> int:
     as_json: bool = args.as_json
     if args.cmd == "pack":
         pack = compose_packs(args.pack_dirs)
-        data: dict[str, Any] = {
+        _emit({
             "ok": True, "expert_id": pack.expert_id, "pack_sha256": pack.pack_sha256,
             "index_bytes": pack.index_bytes, "max_index_bytes": pack.policy.max_index_bytes,
             "skills": sorted(pack.skills), "tools": sorted(pack.tools),
             **({"index_text": pack.index_text} if args.pack_cmd == "show" else {}),
-        }
-        _emit(data, as_json)
+        }, as_json)
         return 0
     if args.cmd == "approvals":
         with StateStore(args.state) as st:
@@ -171,8 +170,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except Exception as exc:  # noqa: BLE001
-        print(json.dumps({"ok": False, "error": str(exc)}) if args.as_json else f"ERROR: {exc}",
-              file=sys.stdout if args.as_json else sys.stderr)
+        as_json = bool(getattr(args, "as_json", False))
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else f"ERROR: {exc}",
+              file=sys.stdout if as_json else sys.stderr)
         return 1
 
 

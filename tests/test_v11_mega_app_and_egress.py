@@ -91,9 +91,13 @@ def test_mega_app_multi_pack_composition_and_collision_rejection(tmp_path: Path)
     with pytest.raises(PackValidationError, match="Tool collision"):
         compose_packs([p_a, p_b])
 
-    # Builtin tools across multiple packs DO compose and merge via most-restrictive-wins!
+    # Builtin tools across multiple packs DO compose and merge via most-restrictive-wins
+    # (including when a declaring pack relies on default_action instead of an explicit rule!).
     b1, b2 = tmp_path / "b-one", tmp_path / "b-two"
-    for p, mem_rule in ((b1, "allow"), (b2, "confirm")):
+    for p, pol in (
+        (b1, "default_action: confirm\nrules: {}\n"),
+        (b2, "default_action: deny\nrules:\n  expert.memory_add: allow\n"),
+    ):
         p.mkdir()
         (p / "persona.md").write_text("Persona", encoding="utf-8")
         (p / "tools.yaml").write_text(
@@ -101,9 +105,7 @@ def test_mega_app_multi_pack_composition_and_collision_rejection(tmp_path: Path)
             "  - {name: expert.memory_add, server: builtin, data_class: m, description: add}\n",
             encoding="utf-8",
         )
-        (p / "policy.yaml").write_text(
-            f"default_action: deny\nrules:\n  expert.memory_add: {mem_rule}\n", encoding="utf-8"
-        )
+        (p / "policy.yaml").write_text(pol, encoding="utf-8")
     bcomp = compose_packs([b1, b2])
     assert bcomp.policy.rules["expert.memory_add"] == "confirm"
 
@@ -137,6 +139,26 @@ def test_v1_database_migrates_cleanly_to_v11_with_scoped_audit_on_approval(tmp_p
     conn.close()
 
     pack = compose_packs([REPO_ROOT / "packs" / "codex-sage"])
+    # Inject a simulated mid-migration failure (bad FTS table) -> BEGIN IMMEDIATE rolls back atomically!
+    bad_db = tmp_path / "v1_rollback.db"
+    bad_db.write_bytes(db_p.read_bytes())
+    c2 = sqlite3.connect(str(bad_db))
+    c2.execute("DROP TABLE memories_fts")
+    c2.commit()
+    c2.close()
+    # Force failure by creating an incompatible view named memories_fts before opening.
+    c3 = sqlite3.connect(str(bad_db))
+    c3.execute("CREATE VIEW memories_fts AS SELECT 1 AS x")
+    c3.commit()
+    c3.close()
+    with pytest.raises(sqlite3.OperationalError):
+        StateStore(bad_db, pack_roots=pack.all_roots())
+    # Verify rollback preserved original legacy row and left NO stranded memories_v1!
+    c4 = sqlite3.connect(str(bad_db))
+    assert c4.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone() is None
+    assert c4.execute("SELECT content FROM memories WHERE key='legacy'").fetchone()[0] == "Legacy airship fact"
+    c4.close()
+
     with StateStore(db_p, pack_roots=pack.all_roots()) as st:
         assert len(st.search_memory("codex-sage", "airship", scope="book:42")) == 1
         sid = st.create_session("codex-sage", "local-default", scope="book:42")["session_id"]

@@ -26,7 +26,6 @@ ACP_PROTOCOL_VERSION = 1
 def _openai_chat_completion(
     broker: LocalBrokerConfig, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    url = broker.base_url.rstrip("/") + "/v1/chat/completions"
     openai_tools = [
         {"type": "function",
          "function": {"name": t["name"], "description": t["description"], "parameters": t["inputSchema"]}}
@@ -35,10 +34,11 @@ def _openai_chat_completion(
     payload: dict[str, Any] = {"model": broker.model, "messages": messages, "temperature": 0.2,
                                **({"tools": openai_tools} if openai_tools else {})}
     req = urllib.request.Request(
-        url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
+        broker.base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST",
     )
     with urllib.request.urlopen(req, timeout=broker.timeout_s) as resp:
-        return dict(json.loads(resp.read().decode("utf-8"))["choices"][0]["message"])
+        return dict(json.loads(resp.read().decode())["choices"][0]["message"])
 
 
 def _extract_prompt_text(params: dict[str, Any]) -> str:

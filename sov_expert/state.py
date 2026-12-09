@@ -16,22 +16,30 @@ DEFAULT_TICKET_TTL_S = 900
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _SCOPE_SEG_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,63}$")
 
-_SCHEMA_SQL = """
-PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS memories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, expert_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
-    key TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(expert_id, scope, key));
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(key, content, tags, content='memories', content_rowid='id');
-CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, key, content, tags) VALUES (new.id, new.key, new.content, new.tags); END;
-CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, key, content, tags)
-    VALUES ('delete', old.id, old.key, old.content, old.tags); END;
-CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, key, content, tags)
-    VALUES ('delete', old.id, old.key, old.content, old.tags);
-    INSERT INTO memories_fts(rowid, key, content, tags) VALUES (new.id, new.key, new.content, new.tags); END;
+_MEM_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS memories ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, expert_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', "
+    "key TEXT NOT NULL, content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', "
+    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(expert_id, scope, key))"
+)
+_MEM_TRIGGER_DDLS = (
+    "CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN "
+    "INSERT INTO memories_fts(rowid, key, content, tags) VALUES (new.id, new.key, new.content, new.tags); END",
+    "CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN "
+    "INSERT INTO memories_fts(memories_fts, rowid, key, content, tags) "
+    "VALUES ('delete', old.id, old.key, old.content, old.tags); END",
+    "CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN "
+    "INSERT INTO memories_fts(memories_fts, rowid, key, content, tags) "
+    "VALUES ('delete', old.id, old.key, old.content, old.tags); "
+    "INSERT INTO memories_fts(rowid, key, content, tags) VALUES (new.id, new.key, new.content, new.tags); END",
+)
+_SCHEMA_SQL = (
+    "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;\n"
+    + _MEM_TABLE_DDL + ";\n"
+    + "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+    "key, content, tags, content='memories', content_rowid='id');\n"
+    + ";\n".join(_MEM_TRIGGER_DDLS) + ";\n"
+    + """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY, expert_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', active_lane TEXT NOT NULL,
     pack_sha256 TEXT NOT NULL DEFAULT '', summary_brief TEXT NOT NULL DEFAULT '',
@@ -55,6 +63,7 @@ CREATE TABLE IF NOT EXISTS confirmations (
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT,
     note TEXT NOT NULL DEFAULT '');
 """
+)
 
 
 class StateError(ValueError):
@@ -81,11 +90,8 @@ def normalize_scope(scope: str = "") -> str:
 
 
 def scope_ancestors(scope: str = "") -> list[str]:
-    """Return inherited scopes from app-global '' down to the exact work-product scope."""
     norm = normalize_scope(scope)
-    if not norm:
-        return [""]
-    parts = norm.split("/")
+    parts = norm.split("/") if norm else []
     return [""] + ["/".join(parts[: i + 1]) for i in range(len(parts))]
 
 
@@ -112,19 +118,28 @@ class StateStore:
 
     def _migrate_v1_if_needed(self) -> None:
         cols = lambda t: {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({t})")}  # noqa: E731
-        with self._conn:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone():
+                raise StateError("Interrupted migration detected: memories_v1 exists")
             for tbl in ("sessions", "audit_log"):
                 if "scope" not in cols(tbl):
                     self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
             if "scope" not in cols("memories"):
-                self._conn.executescript(
-                    "DROP TRIGGER IF EXISTS memories_ai; DROP TRIGGER IF EXISTS memories_ad;"
-                    "DROP TRIGGER IF EXISTS memories_au; ALTER TABLE memories RENAME TO memories_v1;"
-                    + _SCHEMA_SQL
-                    + "INSERT INTO memories(id, expert_id, scope, key, content, tags, created_at, updated_at)"
-                    " SELECT id, expert_id, '', key, content, tags, created_at, updated_at FROM memories_v1;"
-                    "DROP TABLE memories_v1; INSERT INTO memories_fts(memories_fts) VALUES('rebuild');"
-                )
+                for stmt in (
+                    "DROP TRIGGER IF EXISTS memories_ai", "DROP TRIGGER IF EXISTS memories_ad",
+                    "DROP TRIGGER IF EXISTS memories_au", "ALTER TABLE memories RENAME TO memories_v1",
+                    _MEM_TABLE_DDL,
+                    "INSERT INTO memories(id, expert_id, scope, key, content, tags, created_at, updated_at)"
+                    " SELECT id, expert_id, '', key, content, tags, created_at, updated_at FROM memories_v1",
+                    "DROP TABLE memories_v1", *_MEM_TRIGGER_DDLS,
+                    "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+                ):
+                    self._conn.execute(stmt)
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
 
     def __enter__(self) -> StateStore:
         return self
@@ -176,13 +191,11 @@ class StateStore:
 
     def export_memories_markdown(self, expert_id: str, *, scope: str | None = None) -> str:
         anc = scope_ancestors(scope) if scope is not None else None
-        sql = (
-            f"SELECT scope, key, content, tags, updated_at FROM memories WHERE expert_id=? "
-            f"AND scope IN ({','.join('?' for _ in anc)}) ORDER BY scope, key"
-            if anc is not None else
-            "SELECT scope, key, content, tags, updated_at FROM memories WHERE expert_id=? ORDER BY scope, key"
-        )
-        rows = self._conn.execute(sql, [expert_id, *anc] if anc is not None else [expert_id]).fetchall()
+        where = f"expert_id=? AND scope IN ({','.join('?' for _ in anc)})" if anc is not None else "expert_id=?"
+        rows = self._conn.execute(
+            f"SELECT scope, key, content, tags, updated_at FROM memories WHERE {where} ORDER BY scope, key",
+            [expert_id, *anc] if anc is not None else [expert_id],
+        ).fetchall()
         lines = [f"# Expert Memory Export: {expert_id}", ""]
         for r in rows:
             sc, tag = (f" [{r['scope']}]" if r["scope"] else ""), (f" `{r['tags']}`" if r["tags"] else "")
@@ -206,10 +219,9 @@ class StateStore:
         row = self._conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
         if row is None:
             raise StateError(f"Unknown session: {session_id}")
-        sess = dict(row)
-        if expected_expert_id is not None and sess["expert_id"] != expected_expert_id:
+        if expected_expert_id is not None and row["expert_id"] != expected_expert_id:
             raise StateError(f"Session {session_id} belongs to another expert")
-        return sess
+        return dict(row)
 
     def append_turn(
         self, session_id: str, role: str, lane: str, content: str, tool_calls: list[dict[str, Any]] | None = None

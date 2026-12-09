@@ -63,35 +63,28 @@ class EgressAllowlistProxy:
                     return
                 head.extend(chunk)
             if (sep := head.find(b"\r\n\r\n")) == -1:
-                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             parts = bytes(head[:sep]).decode("latin-1", errors="replace").split("\r\n", 1)[0].split()
             if len(parts) != 3 or parts[0].upper() != "CONNECT" or ":" not in parts[1]:
-                conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
             host_raw, port_raw = parts[1].rsplit(":", 1)
             try:
                 host, port = host_raw.strip("[]").lower(), int(port_raw)
             except ValueError:
-                conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             if host not in self.allowed_hosts or port not in self.allowed_ports:
-                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             try:
                 ips = self._resolve(host, port)
                 public_ips = [ip for ip in ips if is_public_ip(ip)]
             except OSError:
-                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             if not public_ips or len(public_ips) != len(ips):
-                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             try:
                 upstream = self._dial(public_ips[0], port, self.timeout_s)
             except OSError:
-                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                return
+                return conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             with upstream:
                 conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 if extra := bytes(head[sep + 4 :]):
