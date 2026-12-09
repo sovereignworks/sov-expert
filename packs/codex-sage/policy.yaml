@@ -1,0 +1,13 @@
+default_action: deny
+max_index_bytes: 8192
+audit_classes:
+  - manuscript_private
+  - manuscript_write
+rules:
+  codex.list_stories: allow
+  codex.get_story_tree: allow
+  codex.get_scene_prose: allow
+  codex.preview_outline_switch: allow
+  codex.create_scene_draft: confirm
+  codex.update_scene_card: confirm
+  codex.apply_outline_switch: confirm

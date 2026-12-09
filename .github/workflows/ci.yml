@@ -1,0 +1,29 @@
+name: ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install package and static tools
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e . ruff pyright pytest
+      - name: Static checks (ruff, pyright)
+        run: |
+          ruff check sov_expert apps tests scripts
+          pyright --pythonpath "$(which python3)" sov_expert apps
+      - name: Hard LOC size gate (<=2000 prod LOC, <=400/file)
+        run: python3 -W error scripts/size_gate.py
+      - name: Real-boundary test suite (-W error)
+        run: pytest -W error -v

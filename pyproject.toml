@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sov-expert"
+version = "0.1.0"
+description = "SOV Expert Kit: immutable packs, separated state, MCP Policy Gateway, unified ACP, CLI-first"
+requires-python = ">=3.12"
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+sov-expert = "sov_expert.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sov_expert*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportMissingTypeStubs = false
+include = ["sov_expert", "apps"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
