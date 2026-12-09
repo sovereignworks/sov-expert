@@ -12,19 +12,13 @@ local_lanes:
     timeout_s: 60.0
     max_tool_steps: 6
 
-# v1 scope: only verified 'acp-stdio' profile is enabled in sandbox.py.
-# Vendor-specific subscription lanes (claude/agy/codex) stay fail-closed until Mark
-# authorizes each subscription and its live bwrap lockdown transcript is verified.
-subscription_lanes:
-  sandbox-acp-demo:
-    vendor_profile: acp-stdio
-    command: ["/usr/bin/python3", "-m", "sov_expert.cli", "acp", "serve-local"]
-    allow_network: false
-    env_allowlist: []
+# Example sandboxed ACP lane (disabled until listed in enabled_subscriptions).
+# Use allowed_egress_hosts to keep --unshare-net while permitting ONLY specific HTTPS APIs
+# via the host-side EgressAllowlistProxy (/run/sov-egress.sock).
+subscription_lanes: {}
 
 tiers:
   fast-local: local-default
-  frontier-judge: sandbox-acp-demo
 
 # Blank paid-API slot: disabled by default; requires Mark's explicit word (approved_by_mark: true).
 api_cheap:

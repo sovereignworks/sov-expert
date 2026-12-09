@@ -1,0 +1,13 @@
+default_action: deny
+max_index_bytes: 8192
+audit_classes:
+  - sovworks_state
+  - sovworks_write
+rules:
+  sovworks.list_programs: allow
+  sovworks.get_program_state: allow
+  sovworks.get_sprint_status: allow
+  sovworks.get_job: allow
+  sovworks.generate_pre_sprint_preview: confirm
+  sovworks.request_sprint_approval: confirm
+  sovworks.build_after_action: confirm

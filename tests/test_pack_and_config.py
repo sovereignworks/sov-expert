@@ -97,8 +97,13 @@ def test_router_defaults_and_strict_boolean_rejection(tmp_path: Path) -> None:
     assert all(not lane.allow_network for lane in cfg.subscription_lanes.values())
     assert cfg.resolve("fast-local").kind == "local"
 
+    dis = RouterConfig(
+        enabled_subscriptions=(),
+        subscription_lanes={"sub-1": SubscriptionLaneConfig("sub-1", "acp-stdio", ("/usr/bin/python3",))},
+        tiers={"fast-local": "local-default", "frontier-judge": "sub-1"},
+    )
     with pytest.raises(SubscriptionDisabledError):
-        cfg.resolve("frontier-judge")
+        dis.resolve("frontier-judge")
     with pytest.raises(SpendingApprovalRequiredError):
         cfg.resolve("api-cheap")
 
@@ -150,6 +155,8 @@ def test_size_gate_counts_sov_expert_and_apps_and_rejects_oversize(tmp_path: Pat
     assert any(r[0] == "apps/codex_mcp.py" for r in rows)
 
     # Synthetic violation (>400 LOC in apps/) must fail the gate.
+    (tmp_path / "sov_expert").mkdir()
+    (tmp_path / "sov_expert" / "__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "apps").mkdir()
     (tmp_path / "apps" / "huge.py").write_text("x = 1\n" * 405, encoding="utf-8")
     ok2, _, _, v2 = mod.check_repo(tmp_path)

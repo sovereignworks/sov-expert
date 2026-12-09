@@ -1,0 +1,75 @@
+servers:
+  sovworks:
+    command: ["{python}", "apps/sovworks_mcp.py"]
+    cwd: "../.."
+    env_allowlist: ["SOV_CONTROL_URL", "SOV_CONTROL_TOKEN"]
+
+tools:
+  - name: sovworks.list_programs
+    server: sovworks
+    data_class: sovworks_state
+    description: List enrolled SovWorks programs and current lifecycle phases.
+    input_schema:
+      type: object
+      properties: {}
+
+  - name: sovworks.get_program_state
+    server: sovworks
+    data_class: sovworks_state
+    description: Read current phase, sprint, blueprint, and 3-pillar sign-off state for a program.
+    input_schema:
+      type: object
+      properties:
+        program_code: {type: string}
+      required: [program_code]
+
+  - name: sovworks.get_sprint_status
+    server: sovworks
+    data_class: sovworks_state
+    description: Read story statuses and active execution state for a program sprint.
+    input_schema:
+      type: object
+      properties:
+        program_code: {type: string}
+      required: [program_code]
+
+  - name: sovworks.get_job
+    server: sovworks
+    data_class: sovworks_state
+    description: Inspect a durable DBOS background job by job_id.
+    input_schema:
+      type: object
+      properties:
+        job_id: {type: string}
+      required: [job_id]
+
+  - name: sovworks.generate_pre_sprint_preview
+    server: sovworks
+    data_class: sovworks_write
+    description: Generate an interactive pre-sprint preview bundle (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        program_code: {type: string}
+      required: [program_code]
+
+  - name: sovworks.request_sprint_approval
+    server: sovworks
+    data_class: sovworks_write
+    description: Request human sprint approval for a program (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        program_code: {type: string}
+        summary: {type: string}
+      required: [program_code]
+
+  - name: sovworks.build_after_action
+    server: sovworks
+    data_class: sovworks_write
+    description: Build the Sprint After-Action HTML5 report bundle (confirmation gated).
+    input_schema:
+      type: object
+      properties:
+        program_code: {type: string}
+      required: [program_code]

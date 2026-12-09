@@ -1,4 +1,4 @@
-"""CLI-first interface for sov-expert with --json output on every command."""
+"""CLI-first interface for sov-expert supporting multi-pack Mega-Apps and work-product scoping."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any
 from sov_expert.acp import LocalAcpAgent, run_session_turn, switch_session_lane
 from sov_expert.config import load_router_config
 from sov_expert.gateway import PolicyGateway
-from sov_expert.pack import load_pack
+from sov_expert.pack import compose_packs
 from sov_expert.state import StateStore
 
 EXIT_CONFIRM_REQUIRED = 3
@@ -25,88 +25,61 @@ def _emit(payload: dict[str, Any], as_json: bool) -> None:
             print(f"{k}: {v}")
 
 
+def _add_opts(sp: argparse.ArgumentParser, *opts: tuple[Any, ...]) -> None:
+    for o in opts:
+        sp.add_argument(*o[:-1], **o[-1])
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sov-expert", description="SOV Expert Kit CLI")
-    p.add_argument("--json", dest="as_json", action="store_true")
-    p.add_argument("--state", default=".sov-expert-state.db")
+    _add_opts(p, ("--json", {"dest": "as_json", "action": "store_true"}),
+              ("--state", {"default": ".sov-expert-state.db"}))
     sub = p.add_subparsers(dest="cmd", required=True)
-
     pk = sub.add_parser("pack").add_subparsers(dest="pack_cmd", required=True)
-    for name in ("validate", "show"):
-        pk.add_parser(name).add_argument("pack_dir")
-
+    for n in ("validate", "show"):
+        pk.add_parser(n).add_argument("pack_dirs", nargs="+")
     ap = sub.add_parser("approvals").add_subparsers(dest="ap_cmd", required=True)
     ap.add_parser("list").add_argument("--status", choices=["pending", "approved", "denied", "consumed"])
     for act in ("approve", "deny"):
-        sp = ap.add_parser(act)
-        sp.add_argument("ticket_id")
-        sp.add_argument("--by", required=True)
-        sp.add_argument("--note", default="")
-
+        _add_opts(ap.add_parser(act), ("ticket_id", {}), ("--by", {"required": True}), ("--note", {"default": ""}))
     mem = sub.add_parser("memory").add_subparsers(dest="mem_cmd", required=True)
-    m_add = mem.add_parser("add")
-    for fl in ("--expert", "--key", "--content"):
-        m_add.add_argument(fl, required=True)
-    m_add.add_argument("--tags", default="")
-    m_s = mem.add_parser("search")
-    m_s.add_argument("--expert", required=True)
-    m_s.add_argument("--query", default="")
-    m_s.add_argument("--limit", type=int, default=10)
-    m_e = mem.add_parser("export")
-    m_e.add_argument("--expert", required=True)
-    m_e.add_argument("--out", required=True)
-
-    sub.add_parser("audit").add_subparsers(dest="au_cmd", required=True).add_parser("tail").add_argument(
-        "--limit", type=int, default=30
-    )
-
+    _add_opts(mem.add_parser("add"), ("--expert", {"required": True}), ("--key", {"required": True}),
+              ("--content", {"required": True}), ("--tags", {"default": ""}), ("--scope", {"default": ""}))
+    _add_opts(mem.add_parser("search"), ("--expert", {"required": True}), ("--query", {"default": ""}),
+              ("--scope", {"default": ""}), ("--limit", {"type": int, "default": 10}))
+    _add_opts(mem.add_parser("export"), ("--expert", {"required": True}),
+              ("--scope", {}), ("--out", {"required": True}))
+    au = sub.add_parser("audit").add_subparsers(dest="au_cmd", required=True)
+    au.add_parser("tail").add_argument("--limit", type=int, default=30)
     se = sub.add_parser("session").add_subparsers(dest="se_cmd", required=True)
-    se_new = se.add_parser("create")
-    se_new.add_argument("--pack", required=True)
-    se_new.add_argument("--lane", default="fast-local")
-    se_new.add_argument("--config")
-    se_sw = se.add_parser("switch-lane")
-    se_sw.add_argument("--session", required=True)
-    se_sw.add_argument("--lane", required=True)
-    se_sw.add_argument("--pack")
-    se_sw.add_argument("--config")
-    se_sw.add_argument("--handshake", action="store_true")
-
-    tl = sub.add_parser("tool").add_subparsers(dest="tl_cmd", required=True).add_parser("call")
-    for fl in ("--pack", "--session", "--name"):
-        tl.add_argument(fl, required=True)
-    tl.add_argument("--lane", default="cli")
-    tl.add_argument("--args", default="{}")
-    tl.add_argument("--ticket")
-
-    ch = sub.add_parser("chat")
-    for fl in ("--pack", "--session", "--message"):
-        ch.add_argument(fl, required=True)
-    ch.add_argument("--config")
-    ch.add_argument("--ticket")
-
-    gw = sub.add_parser("gateway").add_subparsers(dest="gw_cmd", required=True).add_parser("serve")
-    gw.add_argument("--pack", required=True)
-    gw.add_argument("--session", required=True)
-    gw.add_argument("--lane", default="acp-client")
-
-    acp = sub.add_parser("acp").add_subparsers(dest="acp_cmd", required=True).add_parser("serve-local")
-    acp.add_argument("--pack", required=True)
-    acp.add_argument("--config")
+    _add_opts(se.add_parser("create"), ("--pack", {"action": "append", "required": True}),
+              ("--scope", {"default": ""}), ("--lane", {"default": "fast-local"}), ("--config", {}))
+    _add_opts(se.add_parser("switch-lane"), ("--session", {"required": True}), ("--lane", {"required": True}),
+              ("--pack", {"action": "append"}), ("--config", {}), ("--handshake", {"action": "store_true"}))
+    _add_opts(sub.add_parser("tool").add_subparsers(dest="tl_cmd", required=True).add_parser("call"),
+              ("--pack", {"action": "append", "required": True}), ("--session", {"required": True}),
+              ("--name", {"required": True}), ("--lane", {"default": "cli"}),
+              ("--args", {"default": "{}"}), ("--ticket", {}))
+    _add_opts(sub.add_parser("chat"), ("--pack", {"action": "append", "required": True}),
+              ("--session", {"required": True}), ("--message", {"required": True}), ("--config", {}), ("--ticket", {}))
+    _add_opts(sub.add_parser("gateway").add_subparsers(dest="gw_cmd", required=True).add_parser("serve"),
+              ("--pack", {"action": "append", "required": True}),
+              ("--session", {"required": True}), ("--lane", {"default": "acp-client"}))
+    _add_opts(sub.add_parser("acp").add_subparsers(dest="acp_cmd", required=True).add_parser("serve-local"),
+              ("--pack", {"action": "append", "required": True}), ("--config", {}))
     return p
 
 
 def _run(args: argparse.Namespace) -> int:
     as_json: bool = args.as_json
     if args.cmd == "pack":
-        pack = load_pack(args.pack_dir)
-        data: dict[str, Any] = {
+        pack = compose_packs(args.pack_dirs)
+        _emit({
             "ok": True, "expert_id": pack.expert_id, "pack_sha256": pack.pack_sha256,
             "index_bytes": pack.index_bytes, "max_index_bytes": pack.policy.max_index_bytes,
             "skills": sorted(pack.skills), "tools": sorted(pack.tools),
             **({"index_text": pack.index_text} if args.pack_cmd == "show" else {}),
-        }
-        _emit(data, as_json)
+        }, as_json)
         return 0
     if args.cmd == "approvals":
         with StateStore(args.state) as st:
@@ -120,12 +93,13 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "memory":
         with StateStore(args.state) as st:
             if args.mem_cmd == "add":
-                rec = st.add_memory(args.expert, args.key, args.content, args.tags)
+                rec = st.add_memory(args.expert, args.key, args.content, args.tags, scope=args.scope)
                 _emit({"ok": True, "memory": rec}, as_json)
             elif args.mem_cmd == "search":
-                _emit({"items": st.search_memory(args.expert, args.query, args.limit)}, as_json)
+                items = st.search_memory(args.expert, args.query, args.limit, scope=args.scope)
+                _emit({"items": items}, as_json)
             else:
-                md = st.export_memories_markdown(args.expert)
+                md = st.export_memories_markdown(args.expert, scope=args.scope)
                 Path(args.out).write_text(md, encoding="utf-8")
                 _emit({"ok": True, "exported": args.out, "bytes": len(md.encode("utf-8"))}, as_json)
         return 0
@@ -135,12 +109,14 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "session":
         router = load_router_config(args.config)
-        pack = load_pack(args.pack) if getattr(args, "pack", None) else None
-        with StateStore(args.state, pack_root=pack.root if pack else None) as st:
+        pack = compose_packs(args.pack) if getattr(args, "pack", None) else None
+        with StateStore(args.state, pack_roots=pack.all_roots() if pack else ()) as st:
             if args.se_cmd == "create":
                 assert pack is not None
                 resolved = router.resolve(args.lane)
-                sess = st.create_session(pack.expert_id, resolved.lane_id, pack_sha256=pack.pack_sha256)
+                sess = st.create_session(
+                    pack.expert_id, resolved.lane_id, pack_sha256=pack.pack_sha256, scope=args.scope
+                )
                 _emit({"ok": True, "session": sess}, as_json)
             else:
                 gw = PolicyGateway(pack, st) if pack else None
@@ -153,8 +129,9 @@ def _run(args: argparse.Namespace) -> int:
                         gw.close()
                 _emit({"ok": True, **res}, as_json)
         return 0
-    pack = load_pack(args.pack)
-    with StateStore(args.state, pack_root=pack.root) as st:
+
+    pack = compose_packs(args.pack)
+    with StateStore(args.state, pack_roots=pack.all_roots()) as st:
         gw = PolicyGateway(pack, st)
         try:
             if args.cmd == "tool":
@@ -189,15 +166,13 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = _build_parser().parse_args(argv)
     try:
         return _run(args)
     except Exception as exc:  # noqa: BLE001
-        if getattr(args, "as_json", False):
-            print(json.dumps({"ok": False, "error": str(exc)}))
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
+        as_json = bool(getattr(args, "as_json", False))
+        print(json.dumps({"ok": False, "error": str(exc)}) if as_json else f"ERROR: {exc}",
+              file=sys.stdout if as_json else sys.stderr)
         return 1
 
 

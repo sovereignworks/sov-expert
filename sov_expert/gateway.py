@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import os
 import socket
 import sys
 import threading
@@ -14,7 +13,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from sov_expert.pack import ExpertPack, ToolSpec
-from sov_expert.rpc import McpStdioClient, jsonrpc_err
+from sov_expert.rpc import McpStdioClient, UnixSocketServer, jsonrpc_err
 from sov_expert.state import StateStore
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
@@ -26,13 +25,13 @@ _BUILTIN_TOOLS: dict[str, ToolSpec] = {
     ),
     "expert.memory_search": ToolSpec(
         "expert.memory_search", "builtin", "expert_memory", "Full-text search stored memories.",
-        {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
-         "required": ["query"]},
+        {"type": "object", "required": ["query"],
+         "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}},
     ),
     "expert.memory_add": ToolSpec(
         "expert.memory_add", "builtin", "expert_memory", "Store or update a keyed memory note.",
-        {"type": "object", "properties": {"key": {"type": "string"}, "content": {"type": "string"},
-         "tags": {"type": "string"}}, "required": ["key", "content"]},
+        {"type": "object", "required": ["key", "content"],
+         "properties": {"key": {"type": "string"}, "content": {"type": "string"}, "tags": {"type": "string"}}},
     ),
     "expert.session_history": ToolSpec(
         "expert.session_history", "builtin", "expert_memory", "Fetch recent turns for active session.",
@@ -55,7 +54,7 @@ class PolicyGateway:
         self.pack, self.state = pack, state
         self._handlers: dict[str, ToolHandler] = dict(handlers or {})
         self._mcp_clients: dict[str, McpStdioClient] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def close(self) -> None:
         for client in self._mcp_clients.values():
@@ -75,44 +74,46 @@ class PolicyGateway:
             for name, s in sorted(specs.items()) if (act := self._action_for(name)) != "deny"
         ]
 
-    def _exec_builtin(self, tool_name: str, args: dict[str, Any], *, session_id: str) -> dict[str, Any]:
+    def _exec_builtin(
+        self, tool_name: str, args: dict[str, Any], *, session_id: str, scope: str
+    ) -> dict[str, Any]:
         if tool_name == "expert.load_skill":
             sn = str(args.get("name", ""))
             return {"name": sn, "body": self.pack.load_skill_body(sn)}
         if tool_name == "expert.memory_search":
             return {"items": self.state.search_memory(
-                self.pack.expert_id, str(args.get("query", "")), int(args.get("limit", 10))
+                self.pack.expert_id, str(args.get("query", "")), int(args.get("limit", 10)), scope=scope
             )}
         if tool_name == "expert.memory_add":
             return {"memory": self.state.add_memory(
                 self.pack.expert_id, str(args.get("key", "")),
-                str(args.get("content", "")), str(args.get("tags", "")),
+                str(args.get("content", "")), str(args.get("tags", "")), scope=scope,
             )}
         if tool_name == "expert.session_history":
             if args.get("session_id") is not None and str(args["session_id"]) != session_id:
                 raise PermissionError("Cross-session history read is forbidden")
-            turns = self.state.get_turns(
+            return {"session_id": session_id, "turns": self.state.get_turns(
                 session_id, int(args.get("limit", 12)), expected_expert_id=self.pack.expert_id
-            )
-            return {"session_id": session_id, "turns": turns}
+            )}
         raise KeyError(f"Unknown builtin tool: {tool_name}")
 
-    def _exec_tool(self, spec: ToolSpec, args: dict[str, Any], *, session_id: str) -> dict[str, Any]:
+    def _exec_tool(self, spec: ToolSpec, args: dict[str, Any], *, session_id: str, scope: str) -> dict[str, Any]:
         if spec.name in self._handlers:
             return self._handlers[spec.name](args)
         if spec.server == "builtin":
-            return self._exec_builtin(spec.name, args, session_id=session_id)
-        client = self._mcp_clients.setdefault(spec.server, McpStdioClient(self.pack.servers[spec.server]))
-        return client.call_tool(spec.name, args)
+            return self._exec_builtin(spec.name, args, session_id=session_id, scope=scope)
+        return self._mcp_clients.setdefault(
+            spec.server, McpStdioClient(self.pack.servers[spec.server])
+        ).call_tool(spec.name, args)
 
     def _audit(
         self, session_id: str, lane: str, tool_name: str, data_class: str,
-        decision: str, digest: str, ticket_id: str | None = None, detail: str = "",
+        decision: str, digest: str, ticket_id: str | None = None, detail: str = "", scope: str = "",
     ) -> None:
         self.state.record_audit(
-            expert_id=self.pack.expert_id, session_id=session_id, lane=lane, tool_name=tool_name,
-            data_class=data_class, decision=decision, args_sha256=digest,
-            ticket_id=ticket_id, detail=detail,
+            expert_id=self.pack.expert_id, scope=scope, session_id=session_id, lane=lane,
+            tool_name=tool_name, data_class=data_class, decision=decision,
+            args_sha256=digest, ticket_id=ticket_id, detail=detail,
         )
 
     def call_tool(
@@ -121,24 +122,24 @@ class PolicyGateway:
     ) -> dict[str, Any]:
         with self._lock:
             return self._call_locked(
-                tool_name, args, session_id=session_id, lane=lane,
-                confirmation_ticket_id=confirmation_ticket_id,
+                tool_name, args, session_id=session_id, lane=lane, confirmation_ticket_id=confirmation_ticket_id
             )
 
     def _call_locked(
         self, tool_name: str, args: dict[str, Any] | None, *, session_id: str,
         lane: str, confirmation_ticket_id: str | None = None,
     ) -> dict[str, Any]:
-        self.state.get_session(session_id, expected_expert_id=self.pack.expert_id)
+        sess = self.state.get_session(session_id, expected_expert_id=self.pack.expert_id)
+        scope = str(sess.get("scope") or "")
         clean_args = dict(args or {})
         args_json, digest = canonical_args(clean_args)
         spec = self.pack.tools.get(tool_name) or _BUILTIN_TOOLS.get(tool_name)
         if spec is None:
-            self._audit(session_id, lane, tool_name, "undeclared", "DENY_UNDECLARED", digest)
+            self._audit(session_id, lane, tool_name, "undeclared", "DENY_UNDECLARED", digest, scope=scope)
             return {"ok": False, "status": "DENIED", "error": f"Undeclared tool: {tool_name}"}
         action = self._action_for(tool_name)
         if action == "deny":
-            self._audit(session_id, lane, tool_name, spec.data_class, "DENIED", digest, detail="policy.yaml")
+            self._audit(session_id, lane, tool_name, spec.data_class, "DENIED", digest, detail="policy", scope=scope)
             return {"ok": False, "status": "DENIED", "error": f"Tool denied by policy: {tool_name}"}
         used_ticket: str | None = None
         if action == "confirm":
@@ -149,7 +150,7 @@ class PolicyGateway:
                     args_json=args_json, args_sha256=digest, summary=summary,
                 )
                 self._audit(session_id, lane, tool_name, spec.data_class, "REQUIRES_CONFIRMATION",
-                            digest, ticket["ticket_id"], summary)
+                            digest, ticket["ticket_id"], summary, scope=scope)
                 return {"ok": False, "status": "REQUIRES_CONFIRMATION", "ticket_id": ticket["ticket_id"],
                         "tool": tool_name, "args": clean_args, "args_sha256": digest, "summary": summary}
             if not self.state.consume_confirmation(
@@ -157,19 +158,19 @@ class PolicyGateway:
                 tool_name=tool_name, args_sha256=digest,
             ):
                 self._audit(session_id, lane, tool_name, spec.data_class, "CONFIRMATION_INVALID",
-                            digest, confirmation_ticket_id, "Invalid/expired/mismatched/replayed ticket")
+                            digest, confirmation_ticket_id, "Invalid/expired/mismatched/replayed ticket", scope=scope)
                 return {"ok": False, "status": "CONFIRMATION_INVALID",
                         "error": "Ticket invalid, expired, wrong session/args, or already used"}
             used_ticket, decision = confirmation_ticket_id, "ALLOWED_CONFIRMED"
         else:
             decision = "ALLOWED_PRIVATE_READ" if spec.data_class in self.pack.policy.audit_classes else "ALLOWED"
 
-        self._audit(session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket)
+        self._audit(session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket, scope=scope)
         try:
-            result = self._exec_tool(spec, clean_args, session_id=session_id)
+            result = self._exec_tool(spec, clean_args, session_id=session_id, scope=scope)
         except Exception as exc:  # noqa: BLE001
             self._audit(session_id, lane, tool_name, spec.data_class, "EXECUTION_FAILED",
-                        digest, used_ticket, str(exc)[:300])
+                        digest, used_ticket, str(exc)[:300], scope=scope)
             return {"ok": False, "status": "EXECUTION_FAILED", "error": str(exc)}
         return {"ok": True, "status": decision, "result": result}
 
@@ -180,17 +181,14 @@ class PolicyGateway:
             return jsonrpc_err(None, -32700, str(exc))
         if not isinstance(req, dict):
             return jsonrpc_err(None, -32600, "Invalid Request")
-        req_id = req.get("id")
-        if req_id is None:
+        if (req_id := req.get("id")) is None:
             return None
-        method = str(req.get("method", ""))
-        raw_params = req.get("params")
+        method, raw_params = str(req.get("method", "")), req.get("params")
         params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
         if method == "initialize":
             res: dict[str, Any] = {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
                 "serverInfo": {"name": "sov-expert-gateway", "version": "0.1.0"},
-                "capabilities": {"tools": {}},
             }
         elif method == "ping":
             res = {}
@@ -208,7 +206,12 @@ class PolicyGateway:
                     confirmation_ticket_id=str(ticket) if ticket else None,
                 )
             except Exception as exc:  # noqa: BLE001
-                return jsonrpc_err(req_id, -32603, str(exc))
+                err_scope = ""
+                with contextlib.suppress(Exception):
+                    err_scope = str(self.state.get_session(session_id).get("scope") or "")
+                self._audit(session_id, lane, str(params.get("name", "")), "gateway", "GATEWAY_ERROR",
+                            canonical_args(targs)[1], detail=str(exc)[:200], scope=err_scope)
+                return jsonrpc_err(req_id, -32603, "Gateway internal error")
             res = {
                 "content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}],
                 "isError": not out.get("ok", False), "structuredContent": out,
@@ -232,27 +235,8 @@ class GatewayUnixServer:
     """Host-side Unix socket MCP gateway so sandboxed agents NEVER see state DB or secrets."""
 
     def __init__(self, gateway: PolicyGateway, sock_path: Path, *, session_id: str, lane: str) -> None:
-        self.gateway, self.sock_path, self.session_id, self.lane = gateway, sock_path, session_id, lane
-        self._stop = threading.Event()
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        if sock_path.exists():
-            sock_path.unlink()
-        self._sock.bind(str(sock_path))
-        os.chmod(sock_path, 0o600)
-        self._sock.listen(8)
-        self._sock.settimeout(0.2)
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-
-    def _serve(self) -> None:
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+        self.gateway, self.session_id, self.lane = gateway, session_id, lane
+        self._srv = UnixSocketServer(sock_path, self._handle_conn)
 
     def _handle_conn(self, conn: socket.socket) -> None:
         with conn, conn.makefile("r", encoding="utf-8") as r, conn.makefile("w", encoding="utf-8") as w:
@@ -266,10 +250,4 @@ class GatewayUnixServer:
                         w.flush()
 
     def close(self) -> None:
-        self._stop.set()
-        with contextlib.suppress(OSError):
-            self._sock.close()
-        self._thread.join(timeout=2)
-        if self.sock_path.exists():
-            with contextlib.suppress(OSError):
-                self.sock_path.unlink()
+        self._srv.close()

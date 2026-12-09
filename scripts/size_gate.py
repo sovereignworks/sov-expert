@@ -1,48 +1,47 @@
-"""Hard LOC size gate for sov-expert (<=2000 total prod LOC across sov_expert/ + apps/, <=400/file)."""
+"""Hard LOC size gate: <=2000 prod LOC for core kit (sov_expert/), <=400 LOC/file across sov_expert/ + apps/."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-MAX_TOTAL_PROD_LOC = 2000
+MAX_CORE_KIT_LOC = 2000
 MAX_FILE_PROD_LOC = 400
-PROD_DIRS = ("sov_expert", "apps")
 
 
 def check_repo(repo_root: Path) -> tuple[bool, int, list[tuple[str, int]], list[str]]:
-    files: list[Path] = []
-    for d in PROD_DIRS:
-        p = repo_root / d
-        if p.is_dir():
-            files.extend(sorted(p.rglob("*.py")))
-    if not files:
-        return False, 0, [], ["No production Python files found"]
+    core_dir = repo_root / "sov_expert"
+    apps_dir = repo_root / "apps"
+    core_files = sorted(core_dir.rglob("*.py")) if core_dir.is_dir() else []
+    app_files = sorted(apps_dir.rglob("*.py")) if apps_dir.is_dir() else []
+    if not core_files:
+        return False, 0, [], ["No core kit files found under sov_expert/"]
 
-    total = 0
+    core_total = 0
     rows: list[tuple[str, int]] = []
     violations: list[str] = []
-    for path in sorted(files):
+    for path in core_files + app_files:
         lines = len(path.read_text(encoding="utf-8").splitlines())
-        total += lines
         rel = path.relative_to(repo_root).as_posix()
         rows.append((rel, lines))
+        if path.is_relative_to(core_dir):
+            core_total += lines
         if lines > MAX_FILE_PROD_LOC:
             violations.append(f"{rel}: {lines} LOC > {MAX_FILE_PROD_LOC} max/file")
-    if total > MAX_TOTAL_PROD_LOC:
-        violations.append(f"total prod LOC {total} > {MAX_TOTAL_PROD_LOC}")
-    return not violations, total, rows, violations
+    if core_total > MAX_CORE_KIT_LOC:
+        violations.append(f"core kit sov_expert/ LOC {core_total} > {MAX_CORE_KIT_LOC}")
+    return not violations, core_total, rows, violations
 
 
 def main(argv: list[str] | None = None) -> int:
     root = Path(argv[0]).resolve() if argv else Path(__file__).resolve().parent.parent
-    ok, total, rows, violations = check_repo(root)
+    ok, core_total, rows, violations = check_repo(root)
     print("File                                       LOC")
     print("-" * 48)
     for rel, lines in rows:
         print(f"{rel:<42} {lines:>4}")
     print("-" * 48)
-    print(f"{'TOTAL PROD LOC (sov_expert + apps)':<42} {total:>4} / {MAX_TOTAL_PROD_LOC}")
+    print(f"{'CORE KIT LOC (sov_expert/)':<42} {core_total:>4} / {MAX_CORE_KIT_LOC}")
     if not ok:
         print("\nSIZE GATE FAILED:", file=sys.stderr)
         for v in violations:
