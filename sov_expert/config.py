@@ -41,6 +41,7 @@ class SubscriptionLaneConfig:
     vendor_profile: str
     command: tuple[str, ...]
     allow_network: bool = False
+    allowed_egress_hosts: tuple[str, ...] = ()
     env_allowlist: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -88,15 +89,13 @@ class RouterConfig:
     def __post_init__(self) -> None:
         if _require_bool(self.allow_background_polling, "allow_background_polling"):
             raise ConfigError("Background polling of subscriptions is strictly forbidden")
-        if self.api_cheap.enabled and (
-            not self.api_cheap.approved_by_mark
-            or not self.api_cheap.provider.strip()
-            or not self.api_cheap.base_url.strip()
+        if self.api_cheap.enabled and not (
+            self.api_cheap.approved_by_mark and self.api_cheap.provider.strip() and self.api_cheap.base_url.strip()
         ):
             raise SpendingApprovalRequiredError("api-cheap requires approved_by_mark=true and provider")
-        for sub_name in self.enabled_subscriptions:
-            if sub_name not in self.subscription_lanes:
-                raise ConfigError(f"enabled_subscriptions references undefined lane: {sub_name!r}")
+        for s in self.enabled_subscriptions:
+            if s not in self.subscription_lanes:
+                raise ConfigError(f"enabled_subscriptions references undefined lane: {s!r}")
         known = set(self.local_lanes) | set(self.subscription_lanes) | {"api-cheap"}
         for tier, target in self.tiers.items():
             if target not in known:
@@ -154,9 +153,13 @@ def load_router_config(path: str | Path | None) -> RouterConfig:
             raise ConfigError(f"Subscription lane {sname!r} requires a non-empty command list")
         if not isinstance(vp, str) or not vp.strip():
             raise ConfigError(f"Subscription lane {sname!r} requires an explicit vendor_profile")
+        egress_raw = sdata.get("allowed_egress_hosts") or []
+        if not isinstance(egress_raw, list) or not all(isinstance(x, str) for x in egress_raw):
+            raise ConfigError(f"Subscription lane {sname!r} allowed_egress_hosts must be string list")
         sub_lanes[str(sname)] = SubscriptionLaneConfig(
             name=str(sname), vendor_profile=vp.strip(), command=tuple(cmd),
             allow_network=_require_bool(sdata.get("allow_network", False), f"{sname}.allow_network"),
+            allowed_egress_hosts=tuple(x.strip().lower() for x in egress_raw if x.strip()),
             env_allowlist=tuple(str(x) for x in (sdata.get("env_allowlist") or [])),
         )
 

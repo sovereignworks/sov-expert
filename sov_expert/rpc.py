@@ -6,14 +6,51 @@ import contextlib
 import json
 import os
 import select
+import socket
 import subprocess
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import IO, Any
 
 from sov_expert.pack import ServerSpec
+
+
+class UnixSocketServer:
+    """Reusable 0600 host-side Unix socket accept loop (shared by Gateway & Egress proxy)."""
+
+    def __init__(self, sock_path: Path, handler: Callable[[socket.socket], None], backlog: int = 16) -> None:
+        self.sock_path, self._handler, self._stop = sock_path, handler, threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if sock_path.exists():
+            sock_path.unlink()
+        self._sock.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        self._sock.listen(backlog)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handler, args=(conn,), daemon=True).start()
+
+    def close(self) -> None:
+        self._stop.set()
+        with contextlib.suppress(OSError):
+            self._sock.close()
+        self._thread.join(timeout=2)
+        if self.sock_path.exists():
+            with contextlib.suppress(OSError):
+                self.sock_path.unlink()
 
 
 def drain_stderr(stream: IO[bytes] | None, buf: deque[str]) -> None:
@@ -44,6 +81,21 @@ def jsonrpc_err(req_id: Any, code: int, message: str) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
 
+def send_and_read_rpc(
+    proc: subprocess.Popen[bytes] | None, req_id: int, method: str, params: dict[str, Any],
+    rbuf: bytearray, timeout_s: float, stderr_buf: deque[str],
+    *, chunks: list[str] | None = None, on_agent_request: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    if proc is None or proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("Subprocess pipes unavailable")
+    proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n").encode())
+    proc.stdin.flush()
+    return read_jsonrpc_response(
+        proc.stdout.fileno(), rbuf, req_id, timeout_s, stderr_buf,
+        chunks=chunks, on_agent_request=on_agent_request,
+    )
+
+
 def read_jsonrpc_response(
     fd: int, rbuf: bytearray, expected_id: int, timeout_s: float, stderr_buf: deque[str],
     *, chunks: list[str] | None = None, on_agent_request: Callable[[dict[str, Any]], None] | None = None,
@@ -64,7 +116,7 @@ def read_jsonrpc_response(
             if not isinstance(msg, dict):
                 continue
             if "method" in msg:
-                if "id" in msg and on_agent_request is not None:
+                if msg.get("id") is not None and on_agent_request is not None:
                     on_agent_request(msg)
                 elif chunks is not None and msg.get("method") == "session/update":
                     upd = (msg.get("params") or {}).get("update") or {}
@@ -117,16 +169,16 @@ class McpStdioClient:
             raise
         return self._proc
 
+    def _reject_server_req(self, req: dict[str, Any]) -> None:
+        if self._proc is not None and self._proc.stdin is not None:
+            self._proc.stdin.write((jsonrpc_err(req.get("id"), -32601, "Unsupported server request") + "\n").encode())
+            self._proc.stdin.flush()
+
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        proc = self._proc
-        if proc is None or proc.stdin is None or proc.stdout is None:
-            raise RuntimeError(f"MCP server {self.spec.name} is not running")
         self._req_id += 1
-        req = {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
-        proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
-        proc.stdin.flush()
-        return read_jsonrpc_response(
-            proc.stdout.fileno(), self._rbuf, self._req_id, self.timeout_s, self._stderr_buf
+        return send_and_read_rpc(
+            self._proc, self._req_id, method, params, self._rbuf, self.timeout_s,
+            self._stderr_buf, on_agent_request=self._reject_server_req,
         )
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
