@@ -31,11 +31,11 @@ class SovControlBridge:
 
     def __init__(self, base_url: str, *, token: str = "", timeout_s: float = 20.0) -> None:
         parsed = urllib.parse.urlparse(base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"SOV_CONTROL_URL must be http(s): {base_url!r}")
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+            raise ValueError(f"SOV_CONTROL_URL must be http(s) without userinfo: {base_url!r}")
         self.endpoint = base_url.rstrip("/") + "/mcp"
         self.token, self.timeout_s = token, timeout_s
-        self._opener = urllib.request.build_opener(_NoRedirect())
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self._req_id = 0
 
     def call(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -44,10 +44,13 @@ class SovControlBridge:
         target = tool_name.removeprefix("sovworks.")
         if target not in _ALLOWED_TOOLS:
             raise ValueError(f"Unknown SovWorks tool: {tool_name}")
+        fwd_args = dict(args)
+        if "program_code" in fwd_args and "program" not in fwd_args:
+            fwd_args["program"] = fwd_args.pop("program_code")
         self._req_id += 1
         body = {
             "jsonrpc": "2.0", "id": self._req_id, "method": "tools/call",
-            "params": {"name": target, "arguments": args},
+            "params": {"name": target, "arguments": fwd_args},
         }
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.token:
@@ -109,7 +112,7 @@ def serve_stdio(bridge: SovControlBridge, *, stdin: TextIO = sys.stdin, stdout: 
 
 def main() -> int:
     serve_stdio(SovControlBridge(
-        os.environ.get("SOV_CONTROL_URL", "http://127.0.0.1:18786"),
+        os.environ.get("SOV_CONTROL_URL", "http://127.0.0.1:18785"),
         token=os.environ.get("SOV_CONTROL_TOKEN", ""),
     ))
     return 0

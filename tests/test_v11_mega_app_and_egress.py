@@ -319,7 +319,7 @@ def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: 
             payload = (
                 {"programs": [{"code": "CODEX", "phase": "AFTER_ACTION_REVIEW"}]}
                 if name == "list_programs"
-                else {"ok": True}
+                else {"program": body["params"]["arguments"].get("program"), "ok": True}
             )
             resp = json.dumps({
                 "jsonrpc": "2.0", "id": body["id"],
@@ -347,8 +347,11 @@ def test_sovworks_mcp_bridge_via_gateway_real_http(tmp_path: Path, monkeypatch: 
             assert progs["ok"] is True
             assert progs["result"]["data"]["programs"][0]["code"] == "CODEX"
 
+            state = gw.call_tool("sovworks.get_program_state", {"program": "CODEX"}, session_id=sid, lane="local")
+            assert state["ok"] is True and state["result"]["data"]["program"] == "CODEX"
+
             gated = gw.call_tool(
-                "sovworks.request_sprint_approval", {"program_code": "CODEX"}, session_id=sid, lane="local"
+                "sovworks.request_sprint_approval", {"program": "CODEX"}, session_id=sid, lane="local"
             )
             assert gated["status"] == "REQUIRES_CONFIRMATION"
         finally:

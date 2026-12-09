@@ -20,8 +20,8 @@ tools:
     input_schema:
       type: object
       properties:
-        program_code: {type: string}
-      required: [program_code]
+        program: {type: string}
+      required: [program]
 
   - name: sovworks.get_sprint_status
     server: sovworks
@@ -30,8 +30,8 @@ tools:
     input_schema:
       type: object
       properties:
-        program_code: {type: string}
-      required: [program_code]
+        program: {type: string}
+      required: [program]
 
   - name: sovworks.get_job
     server: sovworks
@@ -50,8 +50,10 @@ tools:
     input_schema:
       type: object
       properties:
-        program_code: {type: string}
-      required: [program_code]
+        program: {type: string}
+        sprint_id: {type: string}
+        seed: {type: object}
+      required: [program]
 
   - name: sovworks.request_sprint_approval
     server: sovworks
@@ -60,9 +62,10 @@ tools:
     input_schema:
       type: object
       properties:
-        program_code: {type: string}
+        program: {type: string}
+        sprint_id: {type: string}
         summary: {type: string}
-      required: [program_code]
+      required: [program]
 
   - name: sovworks.build_after_action
     server: sovworks
@@ -71,5 +74,7 @@ tools:
     input_schema:
       type: object
       properties:
-        program_code: {type: string}
-      required: [program_code]
+        program: {type: string}
+        evidence_json_path: {type: string}
+        finalize: {type: boolean}
+      required: [program]
