@@ -99,7 +99,9 @@ def test_router_defaults_and_strict_boolean_rejection(tmp_path: Path) -> None:
 
     dis = RouterConfig(
         enabled_subscriptions=(),
-        subscription_lanes={"sub-1": SubscriptionLaneConfig("sub-1", "acp-stdio", ("/usr/bin/python3",))},
+        subscription_lanes={
+            "sub-1": SubscriptionLaneConfig("sub-1", "acp-stdio", ("/usr/bin/python3",))
+        },
         tiers={"fast-local": "local-default", "frontier-judge": "sub-1"},
     )
     with pytest.raises(SubscriptionDisabledError):
@@ -143,7 +145,9 @@ def test_router_defaults_and_strict_boolean_rejection(tmp_path: Path) -> None:
 
 
 def test_size_gate_counts_sov_expert_and_apps_and_rejects_oversize(tmp_path: Path) -> None:
-    spec = importlib.util.spec_from_file_location("size_gate", REPO_ROOT / "scripts" / "size_gate.py")
+    spec = importlib.util.spec_from_file_location(
+        "size_gate", REPO_ROOT / "scripts" / "size_gate.py"
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -155,11 +159,12 @@ def test_size_gate_counts_sov_expert_and_apps_and_rejects_oversize(tmp_path: Pat
     assert total <= mod.MAX_CORE_KIT_LOC
     assert any(r[0] == "apps/codex_mcp.py" for r in rows)
 
-    # Synthetic violation (>400 LOC in apps/) must fail the gate.
+    # Synthetic violation (>260 AST statements in apps/) and multi-stmt line must fail the gate.
     (tmp_path / "sov_expert").mkdir()
     (tmp_path / "sov_expert" / "__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "apps").mkdir()
-    (tmp_path / "apps" / "huge.py").write_text("x = 1\n" * 405, encoding="utf-8")
+    (tmp_path / "apps" / "huge.py").write_text("x = 1\n" * 270 + "a = 1; b = 2\n", encoding="utf-8")
     ok2, _, _, v2 = mod.check_repo(tmp_path)
     assert ok2 is False
-    assert any("405 LOC" in msg for msg in v2)
+    assert any("stmts > 260" in msg for msg in v2)
+    assert any("multi-statement" in msg for msg in v2)

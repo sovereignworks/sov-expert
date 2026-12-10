@@ -18,12 +18,14 @@ jobs:
       - name: Install package and static tools
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install -e . ruff pyright pytest
-      - name: Static checks (ruff, pyright)
+          python3 -m pip install -e . ruff pyright pytest complexipy
+      - name: Static checks (ruff format/lint, pyright, complexipy)
         run: |
+          ruff format --check sov_expert apps tests scripts
           ruff check sov_expert apps tests scripts
           pyright --pythonpath "$(which python3)" sov_expert apps
-      - name: Hard LOC size gate (<=2000 prod LOC, <=400/file)
+          complexipy --isolated --no-ignore --max-complexity-allowed 15 --failed --plain -- sov_expert apps
+      - name: Hard AST statement & capability-budget gate
         run: python3 -W error scripts/size_gate.py
       - name: Real-boundary test suite (-W error)
         run: pytest -W error -v

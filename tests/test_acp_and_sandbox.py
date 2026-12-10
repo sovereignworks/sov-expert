@@ -35,7 +35,9 @@ def test_local_acp_approve_resume_after_private_read_and_cross_expert_guard(tmp_
         if phase["step"] == 1:
             return {
                 "role": "assistant",
-                "tool_calls": [{"id": "c1", "function": {"name": "codex.list_stories", "arguments": "{}"}}],
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "codex.list_stories", "arguments": "{}"}}
+                ],
             }
         if phase["step"] == 2:
             return {
@@ -56,15 +58,19 @@ def test_local_acp_approve_resume_after_private_read_and_cross_expert_guard(tmp_
         sid = st.create_session(pack.expert_id, "local-default")["session_id"]
         other_sid = st.create_session("other-expert", "local-default")["session_id"]
         gw = PolicyGateway(
-            pack, st,
+            pack,
+            st,
             handlers={
                 "codex.list_stories": lambda _a: {"stories": [{"id": 1}]},
-                "codex.create_scene_draft": lambda a: (writes.append(a) or {"scene": {"id": 55}}),
+                "codex.create_scene_draft": lambda a: writes.append(a) or {"scene": {"id": 55}},
             },
         )
         agent = LocalAcpAgent(
-            pack=pack, state=st, gateway=gw,
-            broker=LocalBrokerConfig(max_tool_steps=5), completion_fn=fake_llm,
+            pack=pack,
+            state=st,
+            gateway=gw,
+            broker=LocalBrokerConfig(max_tool_steps=5),
+            completion_fn=fake_llm,
         )
         with pytest.raises(StateError, match="another expert"):
             agent.run_turn(session_id=other_sid, message="steal history")
@@ -92,7 +98,9 @@ def test_sandbox_v1_fail_closed_profiles_and_strict_file_allowlist(tmp_path: Pat
 
     for forbidden in (Path("/etc/passwd"), Path.home(), tmp_path):
         with pytest.raises(SandboxError):
-            build_bwrap_argv(("/bin/true",), ro_files=(forbidden,), allowed_ro_roots=(tmp_path / "only",))
+            build_bwrap_argv(
+                ("/bin/true",), ro_files=(forbidden,), allowed_ro_roots=(tmp_path / "only",)
+            )
 
     outside = tmp_path / "outside.txt"
     outside.write_text("x", encoding="utf-8")
@@ -167,41 +175,61 @@ def test_real_bwrap_bidirectional_mcp_bridge_and_acp_v1_interop(
     monkeypatch.setenv("SOV_FAKE_SECRET", "must-not-enter-sandbox")
     pack = load_pack(REPO_ROOT / "packs" / "codex-sage")
     sub_cfg = SubscriptionLaneConfig(
-        name="peer-sub", vendor_profile="acp-stdio", command=("/usr/bin/python3", str(peer_script)),
+        name="peer-sub",
+        vendor_profile="acp-stdio",
+        command=("/usr/bin/python3", str(peer_script)),
         allow_network=False,
     )
     disabled_router = RouterConfig(
-        enabled_subscriptions=(), subscription_lanes={"peer-sub": sub_cfg},
+        enabled_subscriptions=(),
+        subscription_lanes={"peer-sub": sub_cfg},
         tiers={"fast-local": "local-default", "frontier-judge": "peer-sub"},
     )
     enabled_router = RouterConfig(
-        enabled_subscriptions=("peer-sub",), subscription_lanes={"peer-sub": sub_cfg},
+        enabled_subscriptions=("peer-sub",),
+        subscription_lanes={"peer-sub": sub_cfg},
         tiers={"fast-local": "local-default", "frontier-judge": "peer-sub"},
     )
 
     writes: list[dict[str, Any]] = []
     with StateStore(tmp_path / "state.db", pack_root=pack.root) as st:
-        sid = st.create_session(pack.expert_id, "local-default", pack_sha256=pack.pack_sha256)["session_id"]
+        sid = st.create_session(pack.expert_id, "local-default", pack_sha256=pack.pack_sha256)[
+            "session_id"
+        ]
         st.append_turn(sid, "user", "local-default", "Earlier local turn about Act II pacing.")
         gw = PolicyGateway(
-            pack, st,
+            pack,
+            st,
             handlers={
                 "codex.list_stories": lambda _a: {"stories": [{"id": 1}]},
-                "codex.create_scene_draft": lambda a: (writes.append(a) or {"scene": {"id": 77}}),
+                "codex.create_scene_draft": lambda a: writes.append(a) or {"scene": {"id": 77}},
             },
         )
         with pytest.raises(SubscriptionDisabledError):
             switch_session_lane(st, disabled_router, sid, "frontier-judge")
 
         sw = switch_session_lane(
-            st, enabled_router, sid, "frontier-judge", pack=pack, gateway=gw,
-            handshake=True, ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
+            st,
+            enabled_router,
+            sid,
+            "frontier-judge",
+            pack=pack,
+            gateway=gw,
+            handshake=True,
+            ro_files=(peer_script,),
+            allowed_ro_roots=(tmp_path,),
         )
         assert sw["handshake_ok"] is True and sw["brief_bytes"] <= MAX_BRIEF_BYTES
 
         t1 = run_session_turn(
-            pack=pack, state=st, gateway=gw, router=enabled_router, session_id=sid,
-            message="Draft scene", ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
+            pack=pack,
+            state=st,
+            gateway=gw,
+            router=enabled_router,
+            session_id=sid,
+            message="Draft scene",
+            ro_files=(peer_script,),
+            allowed_ro_roots=(tmp_path,),
         )
         assert t1["stories_ok"] is True and t1["tools_count"] >= 4
         assert t1["state_db_visible"] is False
@@ -211,9 +239,15 @@ def test_real_bwrap_bidirectional_mcp_bridge_and_acp_v1_interop(
         tid = t1["write_outcome"]["ticket_id"]
         st.resolve_confirmation(tid, "approved", resolved_by="mark")
         t2 = run_session_turn(
-            pack=pack, state=st, gateway=gw, router=enabled_router, session_id=sid,
-            message="Apply approved scene", confirmation_ticket_id=tid,
-            ro_files=(peer_script,), allowed_ro_roots=(tmp_path,),
+            pack=pack,
+            state=st,
+            gateway=gw,
+            router=enabled_router,
+            session_id=sid,
+            message="Apply approved scene",
+            confirmation_ticket_id=tid,
+            ro_files=(peer_script,),
+            allowed_ro_roots=(tmp_path,),
         )
         assert t2["write_outcome"]["ok"] is True
         assert t2["write_outcome"]["status"] == "ALLOWED_CONFIRMED" and len(writes) == 1

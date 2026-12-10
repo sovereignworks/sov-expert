@@ -12,18 +12,23 @@ from typing import Any, TextIO
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
         raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked", headers, fp)
 
-_ALLOWED_TOOLS = frozenset({
-    "list_programs",
-    "get_program_state",
-    "get_sprint_status",
-    "get_job",
-    "generate_pre_sprint_preview",
-    "request_sprint_approval",
-    "build_after_action",
-})
+
+_ALLOWED_TOOLS = frozenset(
+    {
+        "list_programs",
+        "get_program_state",
+        "get_sprint_status",
+        "get_job",
+        "generate_pre_sprint_preview",
+        "request_sprint_approval",
+        "build_after_action",
+    }
+)
 
 
 class SovControlBridge:
@@ -50,7 +55,9 @@ class SovControlBridge:
             fwd_args["program"] = legacy_program
         self._req_id += 1
         body = {
-            "jsonrpc": "2.0", "id": self._req_id, "method": "tools/call",
+            "jsonrpc": "2.0",
+            "id": self._req_id,
+            "method": "tools/call",
             "params": {"name": target, "arguments": fwd_args},
         }
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -65,20 +72,48 @@ class SovControlBridge:
         except urllib.error.HTTPError as exc:
             msg = exc.read().decode("utf-8", errors="replace")[:200]
             raise RuntimeError(f"sov-control HTTP {exc.code}: {msg}") from exc
-        if "error" in parsed:
-            raise RuntimeError(f"sov-control MCP error: {parsed['error']}")
-        result = parsed.get("result") or {}
-        if isinstance(result, dict) and isinstance(result.get("content"), list):
-            for item in result["content"]:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    try:
-                        return {"data": json.loads(item["text"])}
-                    except json.JSONDecodeError:
-                        return {"text": item["text"]}
-        return {"result": result}
+        return _unwrap_mcp_result(parsed)
 
 
-def serve_stdio(bridge: SovControlBridge, *, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
+def _unwrap_mcp_result(parsed: dict[str, Any]) -> dict[str, Any]:
+    if "error" in parsed:
+        raise RuntimeError(f"sov-control MCP error: {parsed['error']}")
+    result = parsed.get("result") or {}
+    content = result.get("content") if isinstance(result, dict) else None
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                try:
+                    return {"data": json.loads(item["text"])}
+                except json.JSONDecodeError:
+                    return {"text": item["text"]}
+    return {"result": result}
+
+
+def _handle_sovworks_rpc(bridge: SovControlBridge, req: dict[str, Any]) -> dict[str, Any]:
+    req_id = req["id"]
+    method = str(req.get("method", ""))
+    raw_p = req.get("params")
+    params = raw_p if isinstance(raw_p, dict) else {}
+    try:
+        if method == "initialize":
+            res: dict[str, Any] = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sovworks-mcp", "version": "0.1.0"},
+            }
+        elif method == "tools/call":
+            res = bridge.call(str(params["name"]), dict(params.get("arguments") or {}))
+        else:
+            raise ValueError(f"Unsupported method: {method}")
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+    except Exception as exc:  # noqa: BLE001
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+
+
+def serve_stdio(
+    bridge: SovControlBridge, *, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout
+) -> None:
     for raw_line in stdin:
         if not raw_line.strip():
             continue
@@ -91,31 +126,17 @@ def serve_stdio(bridge: SovControlBridge, *, stdin: TextIO = sys.stdin, stdout: 
             continue
         if not isinstance(req, dict) or req.get("id") is None:
             continue
-        req_id, method = req["id"], str(req.get("method", ""))
-        try:
-            raw_p = req.get("params")
-            params = raw_p if isinstance(raw_p, dict) else {}
-            if method == "initialize":
-                res: dict[str, Any] = {
-                    "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "sovworks-mcp", "version": "0.1.0"},
-                }
-            elif method == "tools/call":
-                res = bridge.call(str(params["name"]), dict(params.get("arguments") or {}))
-            else:
-                raise ValueError(f"Unsupported method: {method}")
-            resp: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "result": res}
-        except Exception as exc:  # noqa: BLE001
-            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
-        stdout.write(json.dumps(resp) + "\n")
+        stdout.write(json.dumps(_handle_sovworks_rpc(bridge, req)) + "\n")
         stdout.flush()
 
 
 def main() -> int:
-    serve_stdio(SovControlBridge(
-        os.environ.get("SOV_CONTROL_URL", "http://127.0.0.1:18785"),
-        token=os.environ.get("SOV_CONTROL_TOKEN", ""),
-    ))
+    serve_stdio(
+        SovControlBridge(
+            os.environ.get("SOV_CONTROL_URL", "http://127.0.0.1:18785"),
+            token=os.environ.get("SOV_CONTROL_TOKEN", ""),
+        )
+    )
     return 0
 
 

@@ -30,24 +30,63 @@ def test_cli_json_end_to_end_workflow(tmp_path: Path, capsys: pytest.CaptureFixt
     sid = json.loads(capsys.readouterr().out)["session"]["session_id"]
 
     assert (
-        cli_main([
-            "--json", "--state", db, "memory", "add",
-            "--expert", "codex-sage", "--key", "tone", "--content", "Crisp noir pacing", "--tags", "style",
-        ]) == 0
+        cli_main(
+            [
+                "--json",
+                "--state",
+                db,
+                "memory",
+                "add",
+                "--expert",
+                "codex-sage",
+                "--key",
+                "tone",
+                "--content",
+                "Crisp noir pacing",
+                "--tags",
+                "style",
+            ]
+        )
+        == 0
     )
     capsys.readouterr()
 
-    assert cli_main([
-        "--json", "--state", db, "memory", "search", "--expert", "codex-sage", "--query", "noir"
-    ]) == 0
+    assert (
+        cli_main(
+            [
+                "--json",
+                "--state",
+                db,
+                "memory",
+                "search",
+                "--expert",
+                "codex-sage",
+                "--query",
+                "noir",
+            ]
+        )
+        == 0
+    )
     assert len(json.loads(capsys.readouterr().out)["items"]) == 1
 
     # Gated tool returns EXIT_CONFIRM_REQUIRED (3) + full args persisted in approvals list.
-    rc = cli_main([
-        "--json", "--state", db, "tool", "call", "--pack", pack_dir, "--session", sid,
-        "--name", "codex.create_scene_draft",
-        "--args", '{"story_id": 1, "title": "CLI Draft", "goal": "Reach the docks"}',
-    ])
+    rc = cli_main(
+        [
+            "--json",
+            "--state",
+            db,
+            "tool",
+            "call",
+            "--pack",
+            pack_dir,
+            "--session",
+            sid,
+            "--name",
+            "codex.create_scene_draft",
+            "--args",
+            '{"story_id": 1, "title": "CLI Draft", "goal": "Reach the docks"}',
+        ]
+    )
     assert rc == EXIT_CONFIRM_REQUIRED
     gated = json.loads(capsys.readouterr().out)
     assert gated["status"] == "REQUIRES_CONFIRMATION"
@@ -136,7 +175,8 @@ def test_codex_mcp_server_over_real_stdio_http_and_relogin(
             prev = gw.call_tool(
                 "codex.preview_outline_switch",
                 {"story_id": 7, "framework": "heros_journey"},
-                session_id=sid, lane="local",
+                session_id=sid,
+                lane="local",
             )
             assert prev["ok"] is True
 
@@ -146,7 +186,10 @@ def test_codex_mcp_server_over_real_stdio_http_and_relogin(
 
             st.resolve_confirmation(gated["ticket_id"], "approved", resolved_by="mark")
             done = gw.call_tool(
-                "codex.create_scene_draft", args, session_id=sid, lane="local",
+                "codex.create_scene_draft",
+                args,
+                session_id=sid,
+                lane="local",
                 confirmation_ticket_id=gated["ticket_id"],
             )
             assert done["ok"] is True and done["result"]["scene"]["id"] == 42 and len(created) == 1

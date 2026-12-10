@@ -20,21 +20,43 @@ ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
 _BUILTIN_TOOLS: dict[str, ToolSpec] = {
     "expert.load_skill": ToolSpec(
-        "expert.load_skill", "builtin", "pack_config", "Load full markdown body of a named skill.",
+        "expert.load_skill",
+        "builtin",
+        "pack_config",
+        "Load full markdown body of a named skill.",
         {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
     ),
     "expert.memory_search": ToolSpec(
-        "expert.memory_search", "builtin", "expert_memory", "Full-text search stored memories.",
-        {"type": "object", "required": ["query"],
-         "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}},
+        "expert.memory_search",
+        "builtin",
+        "expert_memory",
+        "Full-text search stored memories.",
+        {
+            "type": "object",
+            "required": ["query"],
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        },
     ),
     "expert.memory_add": ToolSpec(
-        "expert.memory_add", "builtin", "expert_memory", "Store or update a keyed memory note.",
-        {"type": "object", "required": ["key", "content"],
-         "properties": {"key": {"type": "string"}, "content": {"type": "string"}, "tags": {"type": "string"}}},
+        "expert.memory_add",
+        "builtin",
+        "expert_memory",
+        "Store or update a keyed memory note.",
+        {
+            "type": "object",
+            "required": ["key", "content"],
+            "properties": {
+                "key": {"type": "string"},
+                "content": {"type": "string"},
+                "tags": {"type": "string"},
+            },
+        },
     ),
     "expert.session_history": ToolSpec(
-        "expert.session_history", "builtin", "expert_memory", "Fetch recent turns for active session.",
+        "expert.session_history",
+        "builtin",
+        "expert_memory",
+        "Fetch recent turns for active session.",
         {"type": "object", "properties": {"limit": {"type": "integer"}}},
     ),
 }
@@ -69,9 +91,15 @@ class PolicyGateway:
     def list_tools(self) -> list[dict[str, Any]]:
         specs = {**_BUILTIN_TOOLS, **self.pack.tools}
         return [
-            {"name": s.name, "description": s.description, "data_class": s.data_class,
-             "policy": act, "inputSchema": s.input_schema}
-            for name, s in sorted(specs.items()) if (act := self._action_for(name)) != "deny"
+            {
+                "name": s.name,
+                "description": s.description,
+                "data_class": s.data_class,
+                "policy": act,
+                "inputSchema": s.input_schema,
+            }
+            for name, s in sorted(specs.items())
+            if (act := self._action_for(name)) != "deny"
         ]
 
     def _exec_builtin(
@@ -81,23 +109,38 @@ class PolicyGateway:
             sn = str(args.get("name", ""))
             return {"name": sn, "body": self.pack.load_skill_body(sn)}
         if tool_name == "expert.memory_search":
-            return {"items": self.state.search_memory(
-                self.pack.expert_id, str(args.get("query", "")), int(args.get("limit", 10)), scope=scope
-            )}
+            return {
+                "items": self.state.search_memory(
+                    self.pack.expert_id,
+                    str(args.get("query", "")),
+                    int(args.get("limit", 10)),
+                    scope=scope,
+                )
+            }
         if tool_name == "expert.memory_add":
-            return {"memory": self.state.add_memory(
-                self.pack.expert_id, str(args.get("key", "")),
-                str(args.get("content", "")), str(args.get("tags", "")), scope=scope,
-            )}
+            return {
+                "memory": self.state.add_memory(
+                    self.pack.expert_id,
+                    str(args.get("key", "")),
+                    str(args.get("content", "")),
+                    str(args.get("tags", "")),
+                    scope=scope,
+                )
+            }
         if tool_name == "expert.session_history":
             if args.get("session_id") is not None and str(args["session_id"]) != session_id:
                 raise PermissionError("Cross-session history read is forbidden")
-            return {"session_id": session_id, "turns": self.state.get_turns(
-                session_id, int(args.get("limit", 12)), expected_expert_id=self.pack.expert_id
-            )}
+            return {
+                "session_id": session_id,
+                "turns": self.state.get_turns(
+                    session_id, int(args.get("limit", 12)), expected_expert_id=self.pack.expert_id
+                ),
+            }
         raise KeyError(f"Unknown builtin tool: {tool_name}")
 
-    def _exec_tool(self, spec: ToolSpec, args: dict[str, Any], *, session_id: str, scope: str) -> dict[str, Any]:
+    def _exec_tool(
+        self, spec: ToolSpec, args: dict[str, Any], *, session_id: str, scope: str
+    ) -> dict[str, Any]:
         if spec.name in self._handlers:
             return self._handlers[spec.name](args)
         if spec.server == "builtin":
@@ -107,27 +150,56 @@ class PolicyGateway:
         ).call_tool(spec.name, args)
 
     def _audit(
-        self, session_id: str, lane: str, tool_name: str, data_class: str,
-        decision: str, digest: str, ticket_id: str | None = None, detail: str = "", scope: str = "",
+        self,
+        session_id: str,
+        lane: str,
+        tool_name: str,
+        data_class: str,
+        decision: str,
+        digest: str,
+        ticket_id: str | None = None,
+        detail: str = "",
+        scope: str = "",
     ) -> None:
         self.state.record_audit(
-            expert_id=self.pack.expert_id, scope=scope, session_id=session_id, lane=lane,
-            tool_name=tool_name, data_class=data_class, decision=decision,
-            args_sha256=digest, ticket_id=ticket_id, detail=detail,
+            expert_id=self.pack.expert_id,
+            scope=scope,
+            session_id=session_id,
+            lane=lane,
+            tool_name=tool_name,
+            data_class=data_class,
+            decision=decision,
+            args_sha256=digest,
+            ticket_id=ticket_id,
+            detail=detail,
         )
 
     def call_tool(
-        self, tool_name: str, args: dict[str, Any] | None, *, session_id: str,
-        lane: str, confirmation_ticket_id: str | None = None,
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        *,
+        session_id: str,
+        lane: str,
+        confirmation_ticket_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             return self._call_locked(
-                tool_name, args, session_id=session_id, lane=lane, confirmation_ticket_id=confirmation_ticket_id
+                tool_name,
+                args,
+                session_id=session_id,
+                lane=lane,
+                confirmation_ticket_id=confirmation_ticket_id,
             )
 
     def _call_locked(
-        self, tool_name: str, args: dict[str, Any] | None, *, session_id: str,
-        lane: str, confirmation_ticket_id: str | None = None,
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        *,
+        session_id: str,
+        lane: str,
+        confirmation_ticket_id: str | None = None,
     ) -> dict[str, Any]:
         sess = self.state.get_session(session_id, expected_expert_id=self.pack.expert_id)
         scope = str(sess.get("scope") or "")
@@ -135,44 +207,143 @@ class PolicyGateway:
         args_json, digest = canonical_args(clean_args)
         spec = self.pack.tools.get(tool_name) or _BUILTIN_TOOLS.get(tool_name)
         if spec is None:
-            self._audit(session_id, lane, tool_name, "undeclared", "DENY_UNDECLARED", digest, scope=scope)
+            self._audit(
+                session_id, lane, tool_name, "undeclared", "DENY_UNDECLARED", digest, scope=scope
+            )
             return {"ok": False, "status": "DENIED", "error": f"Undeclared tool: {tool_name}"}
         action = self._action_for(tool_name)
         if action == "deny":
-            self._audit(session_id, lane, tool_name, spec.data_class, "DENIED", digest, detail="policy", scope=scope)
+            self._audit(
+                session_id,
+                lane,
+                tool_name,
+                spec.data_class,
+                "DENIED",
+                digest,
+                detail="policy",
+                scope=scope,
+            )
             return {"ok": False, "status": "DENIED", "error": f"Tool denied by policy: {tool_name}"}
         used_ticket: str | None = None
         if action == "confirm":
             if not confirmation_ticket_id:
                 summary = f"Confirm {tool_name} ({spec.data_class}) args={args_json[:180]}"
                 ticket = self.state.create_confirmation(
-                    expert_id=self.pack.expert_id, session_id=session_id, tool_name=tool_name,
-                    args_json=args_json, args_sha256=digest, summary=summary,
+                    expert_id=self.pack.expert_id,
+                    session_id=session_id,
+                    tool_name=tool_name,
+                    args_json=args_json,
+                    args_sha256=digest,
+                    summary=summary,
                 )
-                self._audit(session_id, lane, tool_name, spec.data_class, "REQUIRES_CONFIRMATION",
-                            digest, ticket["ticket_id"], summary, scope=scope)
-                return {"ok": False, "status": "REQUIRES_CONFIRMATION", "ticket_id": ticket["ticket_id"],
-                        "tool": tool_name, "args": clean_args, "args_sha256": digest, "summary": summary}
+                self._audit(
+                    session_id,
+                    lane,
+                    tool_name,
+                    spec.data_class,
+                    "REQUIRES_CONFIRMATION",
+                    digest,
+                    ticket["ticket_id"],
+                    summary,
+                    scope=scope,
+                )
+                return {
+                    "ok": False,
+                    "status": "REQUIRES_CONFIRMATION",
+                    "ticket_id": ticket["ticket_id"],
+                    "tool": tool_name,
+                    "args": clean_args,
+                    "args_sha256": digest,
+                    "summary": summary,
+                }
             if not self.state.consume_confirmation(
-                confirmation_ticket_id, expert_id=self.pack.expert_id, session_id=session_id,
-                tool_name=tool_name, args_sha256=digest,
+                confirmation_ticket_id,
+                expert_id=self.pack.expert_id,
+                session_id=session_id,
+                tool_name=tool_name,
+                args_sha256=digest,
             ):
-                self._audit(session_id, lane, tool_name, spec.data_class, "CONFIRMATION_INVALID",
-                            digest, confirmation_ticket_id, "Invalid/expired/mismatched/replayed ticket", scope=scope)
-                return {"ok": False, "status": "CONFIRMATION_INVALID",
-                        "error": "Ticket invalid, expired, wrong session/args, or already used"}
+                self._audit(
+                    session_id,
+                    lane,
+                    tool_name,
+                    spec.data_class,
+                    "CONFIRMATION_INVALID",
+                    digest,
+                    confirmation_ticket_id,
+                    "Invalid/expired/mismatched/replayed ticket",
+                    scope=scope,
+                )
+                return {
+                    "ok": False,
+                    "status": "CONFIRMATION_INVALID",
+                    "error": "Ticket invalid, expired, wrong session/args, or already used",
+                }
             used_ticket, decision = confirmation_ticket_id, "ALLOWED_CONFIRMED"
         else:
-            decision = "ALLOWED_PRIVATE_READ" if spec.data_class in self.pack.policy.audit_classes else "ALLOWED"
+            decision = (
+                "ALLOWED_PRIVATE_READ"
+                if spec.data_class in self.pack.policy.audit_classes
+                else "ALLOWED"
+            )
 
-        self._audit(session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket, scope=scope)
+        self._audit(
+            session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket, scope=scope
+        )
         try:
             result = self._exec_tool(spec, clean_args, session_id=session_id, scope=scope)
         except Exception as exc:  # noqa: BLE001
-            self._audit(session_id, lane, tool_name, spec.data_class, "EXECUTION_FAILED",
-                        digest, used_ticket, str(exc)[:300], scope=scope)
+            self._audit(
+                session_id,
+                lane,
+                tool_name,
+                spec.data_class,
+                "EXECUTION_FAILED",
+                digest,
+                used_ticket,
+                str(exc)[:300],
+                scope=scope,
+            )
             return {"ok": False, "status": "EXECUTION_FAILED", "error": str(exc)}
         return {"ok": True, "status": decision, "result": result}
+
+    def _handle_mcp_tool_call(
+        self, req_id: Any, params: dict[str, Any], *, session_id: str, lane: str
+    ) -> str:
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return jsonrpc_err(req_id, -32602, "tools/call arguments must be an object")
+        targs = dict(raw_args or {})
+        ticket = targs.pop("_confirmation_ticket_id", None)
+        try:
+            out = self.call_tool(
+                str(params.get("name", "")),
+                targs,
+                session_id=session_id,
+                lane=lane,
+                confirmation_ticket_id=str(ticket) if ticket else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_scope = ""
+            with contextlib.suppress(Exception):
+                err_scope = str(self.state.get_session(session_id).get("scope") or "")
+            self._audit(
+                session_id,
+                lane,
+                str(params.get("name", "")),
+                "gateway",
+                "GATEWAY_ERROR",
+                canonical_args(targs)[1],
+                detail=str(exc)[:200],
+                scope=err_scope,
+            )
+            return jsonrpc_err(req_id, -32603, "Gateway internal error")
+        res = {
+            "content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}],
+            "isError": not out.get("ok", False),
+            "structuredContent": out,
+        }
+        return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
 
     def handle_mcp_request(self, raw_line: str, *, session_id: str, lane: str) -> str | None:
         try:
@@ -181,44 +352,28 @@ class PolicyGateway:
             return jsonrpc_err(None, -32700, str(exc))
         if not isinstance(req, dict):
             return jsonrpc_err(None, -32600, "Invalid Request")
-        if (req_id := req.get("id")) is None:
+        req_id = req.get("id")
+        if req_id is None:
             return None
-        method, raw_params = str(req.get("method", "")), req.get("params")
+        method = str(req.get("method", ""))
+        raw_params = req.get("params")
         params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
         if method == "initialize":
             res: dict[str, Any] = {
-                "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
                 "serverInfo": {"name": "sov-expert-gateway", "version": "0.1.0"},
             }
-        elif method == "ping":
-            res = {}
-        elif method == "tools/list":
-            res = {"tools": self.list_tools()}
-        elif method == "tools/call":
-            raw_args = params.get("arguments")
-            if raw_args is not None and not isinstance(raw_args, dict):
-                return jsonrpc_err(req_id, -32602, "tools/call arguments must be an object")
-            targs = dict(raw_args or {})
-            ticket = targs.pop("_confirmation_ticket_id", None)
-            try:
-                out = self.call_tool(
-                    str(params.get("name", "")), targs, session_id=session_id, lane=lane,
-                    confirmation_ticket_id=str(ticket) if ticket else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                err_scope = ""
-                with contextlib.suppress(Exception):
-                    err_scope = str(self.state.get_session(session_id).get("scope") or "")
-                self._audit(session_id, lane, str(params.get("name", "")), "gateway", "GATEWAY_ERROR",
-                            canonical_args(targs)[1], detail=str(exc)[:200], scope=err_scope)
-                return jsonrpc_err(req_id, -32603, "Gateway internal error")
-            res = {
-                "content": [{"type": "text", "text": json.dumps(out, sort_keys=True)}],
-                "isError": not out.get("ok", False), "structuredContent": out,
-            }
-        else:
-            return jsonrpc_err(req_id, -32601, f"Unknown method: {method}")
-        return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
+            return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
+        if method == "ping":
+            return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        if method == "tools/list":
+            return json.dumps(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools()}}
+            )
+        if method == "tools/call":
+            return self._handle_mcp_tool_call(req_id, params, session_id=session_id, lane=lane)
+        return jsonrpc_err(req_id, -32601, f"Unknown method: {method}")
 
     def serve_mcp_stdio(
         self, *, session_id: str, lane: str, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout
@@ -234,12 +389,18 @@ class PolicyGateway:
 class GatewayUnixServer:
     """Host-side Unix socket MCP gateway so sandboxed agents NEVER see state DB or secrets."""
 
-    def __init__(self, gateway: PolicyGateway, sock_path: Path, *, session_id: str, lane: str) -> None:
+    def __init__(
+        self, gateway: PolicyGateway, sock_path: Path, *, session_id: str, lane: str
+    ) -> None:
         self.gateway, self.session_id, self.lane = gateway, session_id, lane
         self._srv = UnixSocketServer(sock_path, self._handle_conn)
 
     def _handle_conn(self, conn: socket.socket) -> None:
-        with conn, conn.makefile("r", encoding="utf-8") as r, conn.makefile("w", encoding="utf-8") as w:
+        with (
+            conn,
+            conn.makefile("r", encoding="utf-8") as r,
+            conn.makefile("w", encoding="utf-8") as w,
+        ):
             for line in r:
                 if line.strip():
                     reply = self.gateway.handle_mcp_request(
