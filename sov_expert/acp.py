@@ -16,7 +16,11 @@ from typing import Any, TextIO
 
 from sov_expert.config import LocalBrokerConfig, RouterConfig
 from sov_expert.gateway import PolicyGateway
-from sov_expert.history import normalize_model_tool_calls, replay_history_messages
+from sov_expert.history import (
+    NormalizedToolCall,
+    normalize_model_tool_calls,
+    replay_history_messages,
+)
 from sov_expert.pack import ExpertPack
 from sov_expert.rpc import close_subprocess, drain_stderr, jsonrpc_err, send_and_read_rpc
 from sov_expert.state import StateStore
@@ -131,24 +135,31 @@ class LocalAcpAgent:
 
     def _run_tool_batch(
         self,
-        normalized: list[tuple[dict[str, Any], str, dict[str, Any] | None, str | None]],
+        normalized: list[NormalizedToolCall],
         session_id: str,
         ticket: str | None,
         messages: list[dict[str, Any]],
         executed: list[dict[str, Any]],
     ) -> tuple[dict[str, Any] | None, str, str | None]:
-        for wire, tname, parsed_args, parse_err in normalized:
-            if parse_err is not None or parsed_args is None:
+        for call in normalized:
+            if not call.valid_name:
                 targs: dict[str, Any] = {}
                 outcome: dict[str, Any] = {
                     "ok": False,
+                    "status": "UNKNOWN_TOOL",
+                    "error": "invalid tool name",
+                }
+            elif call.error is not None or call.args is None:
+                targs = {}
+                outcome = {
+                    "ok": False,
                     "status": "BAD_ARGS",
-                    "error": parse_err or "invalid arguments",
+                    "error": call.error or "invalid arguments",
                 }
             else:
-                targs = parsed_args
+                targs = call.args
                 outcome = self.gateway.call_tool(
-                    tname,
+                    call.name,
                     targs,
                     session_id=session_id,
                     lane=self.lane_id,
@@ -156,11 +167,11 @@ class LocalAcpAgent:
                 )
                 if outcome.get("status") in ("ALLOWED_CONFIRMED", "CONFIRMATION_INVALID"):
                     ticket = None
-            executed.append({"tool": tname, "args": targs, "outcome": outcome})
+            executed.append({"tool": call.name, "args": targs, "outcome": outcome})
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": wire["id"],
+                    "tool_call_id": call.wire["id"],
                     "content": json.dumps(outcome, sort_keys=True),
                 }
             )
@@ -199,7 +210,7 @@ class LocalAcpAgent:
                 {
                     "role": "assistant",
                     "content": raw_content if isinstance(raw_content, str) else "",
-                    "tool_calls": [wire for wire, _, _, _ in normalized],
+                    "tool_calls": [call.wire for call in normalized],
                 }
             )
             pending, reply, ticket = self._run_tool_batch(

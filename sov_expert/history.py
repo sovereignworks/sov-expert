@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+SAFE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_REPLAY_RESULT_CHARS = 1200
 MAX_REPLAY_ARGS_CHARS = 600
 MAX_REPLAY_TOOLS_PER_TURN = 16
 MAX_REPLAY_TOTAL_CHARS = 16000
 _STUB_OUTCOME = '{"truncated":true}'
 _STUB_ARGS = "{}"
+
+
+class NormalizedToolCall(NamedTuple):
+    wire: dict[str, Any]
+    name: str
+    valid_name: bool
+    args: dict[str, Any] | None
+    error: str | None
 
 
 def safe_tool_name(raw: Any) -> str:
@@ -22,22 +31,33 @@ def safe_tool_name(raw: Any) -> str:
     return "<invalid>"
 
 
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _compact_base_meta(value: Any, max_chars: int) -> tuple[dict[str, Any], int]:
+    base: dict[str, Any] = {"truncated": True}
+    if isinstance(value, dict):
+        if isinstance(value.get("ok"), bool):
+            base["ok"] = value["ok"]
+        for key in ("status", "changeset_id", "error"):
+            if value.get(key) is not None:
+                base[key] = str(value[key])[:140]
+    base_len = len(json.dumps(base, sort_keys=True, separators=(",", ":")))
+    if base_len >= max_chars and "error" in base:
+        base.pop("error", None)
+        base_len = len(json.dumps(base, sort_keys=True, separators=(",", ":")))
+    return base, base_len
+
+
 def compact_json_blob(value: Any, max_chars: int = MAX_REPLAY_RESULT_CHARS) -> str:
     """Serialize any JSON-compatible value strictly within max_chars as valid JSON."""
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
     if len(raw) <= max_chars:
         return raw
-    base: dict[str, Any] = {"truncated": True}
-    if isinstance(value, dict):
-        if "ok" in value and isinstance(value["ok"], bool):
-            base["ok"] = value["ok"]
-        for key in ("status", "changeset_id", "error"):
-            if key in value and value[key] is not None:
-                base[key] = str(value[key])[:140]
-    base_len = len(json.dumps(base, sort_keys=True, separators=(",", ":")))
+    base, base_len = _compact_base_meta(value, max_chars)
     if base_len >= max_chars:
         return _STUB_OUTCOME
-    # Shrink preview slice until final JSON-escaped dump fits strictly within max_chars.
     budget = max(0, max_chars - base_len - 16)
     preview = raw[:budget]
     while preview:
@@ -49,59 +69,76 @@ def compact_json_blob(value: Any, max_chars: int = MAX_REPLAY_RESULT_CHARS) -> s
 
 
 def parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Strictly parse tool arguments as a JSON object; reject lists/primitives/deep nesting."""
+    """Strictly parse tool arguments as a finite JSON object; map None/blank string to {}."""
     try:
-        if isinstance(raw_args, str):
-            parsed = json.loads(raw_args)
-        elif raw_args is None:
-            parsed = {}
+        if raw_args is None:
+            parsed: Any = {}
+        elif isinstance(raw_args, str):
+            parsed = (
+                {}
+                if not raw_args.strip()
+                else json.loads(raw_args, parse_constant=_reject_nonfinite)
+            )
         else:
             parsed = raw_args
         if not isinstance(parsed, dict):
             return None, "tool arguments must be a JSON object"
+        json.dumps(parsed, allow_nan=False)
         return parsed, None
     except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
         return None, str(exc)
 
 
-def normalize_model_tool_calls(
-    raw_calls: Any, step_idx: int
-) -> list[tuple[dict[str, Any], str, dict[str, Any] | None, str | None]]:
-    """Sanitize model-emitted tool_calls into valid OpenAI format with unique IDs."""
+def _unique_call_id(raw_id: Any, step_idx: int, idx: int, seen_ids: set[str]) -> str:
+    cid = raw_id.strip() if isinstance(raw_id, str) else ""
+    if not SAFE_CALL_ID_RE.fullmatch(cid) or cid in seen_ids:
+        n = idx
+        cid = f"call_{step_idx}_{n}"
+        while cid in seen_ids:
+            n += 1
+            cid = f"call_{step_idx}_{n}_x"
+    seen_ids.add(cid)
+    return cid
+
+
+def normalize_model_tool_calls(raw_calls: Any, step_idx: int) -> list[NormalizedToolCall]:
+    """Sanitize model-emitted tool_calls into strict OpenAI format with unique safe IDs."""
     if not isinstance(raw_calls, list):
         return []
-    out: list[tuple[dict[str, Any], str, dict[str, Any] | None, str | None]] = []
+    out: list[NormalizedToolCall] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(raw_calls):
         if not isinstance(item, dict):
             continue
         fn = item.get("function")
         fn_dict = fn if isinstance(fn, dict) else {}
-        tname = str(fn_dict.get("name") or "")
-        raw_id = item.get("id")
-        cid = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
-        if not cid or cid in seen_ids:
-            cid = f"call_{step_idx}_{idx}"
-        seen_ids.add(cid)
+        raw_name = fn_dict.get("name")
+        is_valid = isinstance(raw_name, str) and bool(SAFE_TOOL_NAME_RE.fullmatch(raw_name))
+        wire_name = str(raw_name) if is_valid else "invalid_tool"
+        cid = _unique_call_id(item.get("id"), step_idx, idx, seen_ids)
         parsed, err = parse_tool_arguments(fn_dict.get("arguments"))
         serialized_args = (
-            json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+            json.dumps(parsed, sort_keys=True, separators=(",", ":"), allow_nan=False)
             if parsed is not None
             else _STUB_ARGS
         )
         wire = {
             "id": cid,
             "type": "function",
-            "function": {"name": safe_tool_name(tname), "arguments": serialized_args},
+            "function": {"name": wire_name, "arguments": serialized_args},
         }
-        out.append((wire, tname, parsed, err))
+        out.append(
+            NormalizedToolCall(wire, wire_name if is_valid else "<invalid>", is_valid, parsed, err)
+        )
     return out
 
 
 def _build_turn_tool_pairs(
     turn: dict[str, Any], turn_idx: int, remaining_budget: int
 ) -> tuple[list[dict[str, Any]], int]:
-    raw_calls = turn.get("tool_calls") or []
+    raw_calls = turn.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return [], remaining_budget
     tid = turn.get("id") if turn.get("id") is not None else turn_idx
     api_calls: list[dict[str, Any]] = []
     tool_msgs: list[dict[str, Any]] = []
@@ -137,7 +174,7 @@ def _build_turn_tool_pairs(
 def replay_history_messages(
     turns: list[dict[str, Any]], total_budget: int = MAX_REPLAY_TOTAL_CHARS
 ) -> list[dict[str, Any]]:
-    """Replay bounded user/assistant/tool history allocating budget newest-to-oldest."""
+    """Replay user/assistant/tool history; total_budget bounds tool payloads newest-to-oldest."""
     start = next((i for i, t in enumerate(turns) if t.get("role") == "user"), len(turns))
     window = turns[start:]
     per_turn_msgs: list[list[dict[str, Any]]] = [[] for _ in window]
