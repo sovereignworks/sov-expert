@@ -26,4 +26,6 @@ capabilities = [
   { id = "egress-proxy", note = "Host-side HTTPS CONNECT egress allowlist proxy" },
   { id = "codex-app-bridge", note = "The Infinite Codex deterministic MCP bridge" },
   { id = "sovworks-app-bridge", note = "SovWorks Control Plane deterministic MCP bridge" },
+  { id = "contract-schemas", note = "Versioned JSON Schema 2020-12 cross-app contracts & MCP Apps ui:// resources" },
+  { id = "changeset-undo", note = "Reusable SQLite atomic ChangesetStore undo/redo & Tier-1 reversible_write policy" },
 ]

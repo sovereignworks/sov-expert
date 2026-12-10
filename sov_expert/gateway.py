@@ -90,16 +90,31 @@ class PolicyGateway:
 
     def list_tools(self) -> list[dict[str, Any]]:
         specs = {**_BUILTIN_TOOLS, **self.pack.tools}
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for name, s in sorted(specs.items()):
+            if (act := self._action_for(name)) == "deny":
+                continue
+            item: dict[str, Any] = {
                 "name": s.name,
                 "description": s.description,
                 "data_class": s.data_class,
                 "policy": act,
                 "inputSchema": s.input_schema,
             }
-            for name, s in sorted(specs.items())
-            if (act := self._action_for(name)) != "deny"
+            if s.ui_resource:
+                item["_meta"] = {"ui": {"resourceUri": s.ui_resource}}
+            out.append(item)
+        return out
+
+    def list_resources(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "uri": u.uri,
+                "name": u.name,
+                "description": u.description,
+                "mimeType": u.mime_type,
+            }
+            for u in sorted(self.pack.ui_resources.values(), key=lambda x: x.uri)
         ]
 
     def _exec_builtin(
@@ -281,11 +296,7 @@ class PolicyGateway:
                 }
             used_ticket, decision = confirmation_ticket_id, "ALLOWED_CONFIRMED"
         else:
-            decision = (
-                "ALLOWED_PRIVATE_READ"
-                if spec.data_class in self.pack.policy.audit_classes
-                else "ALLOWED"
-            )
+            decision = self._allowed_decision(action, spec)
 
         self._audit(
             session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket, scope=scope
@@ -305,7 +316,60 @@ class PolicyGateway:
                 scope=scope,
             )
             return {"ok": False, "status": "EXECUTION_FAILED", "error": str(exc)}
+        if action == "reversible_write":
+            return self._finalize_reversible(
+                session_id=session_id,
+                lane=lane,
+                spec=spec,
+                digest=digest,
+                scope=scope,
+                decision=decision,
+                result=result,
+            )
         return {"ok": True, "status": decision, "result": result}
+
+    def _allowed_decision(self, action: str, spec: ToolSpec) -> str:
+        if action == "reversible_write":
+            return "ALLOWED_REVERSIBLE_WRITE"
+        if spec.data_class in self.pack.policy.audit_classes:
+            return "ALLOWED_PRIVATE_READ"
+        return "ALLOWED"
+
+    def _finalize_reversible(
+        self,
+        *,
+        session_id: str,
+        lane: str,
+        spec: ToolSpec,
+        digest: str,
+        scope: str,
+        decision: str,
+        result: Any,
+    ) -> dict[str, Any]:
+        cid = str(result.get("changeset_id") or "").strip() if isinstance(result, dict) else ""
+        if not cid:
+            self._audit(
+                session_id,
+                lane,
+                spec.name,
+                spec.data_class,
+                "REVERSIBLE_CONTRACT_VIOLATION",
+                digest,
+                detail="missing changeset_id",
+                scope=scope,
+            )
+            return {
+                "ok": False,
+                "status": "REVERSIBLE_CONTRACT_VIOLATION",
+                "error": f"reversible_write tool {spec.name} did not return changeset_id",
+            }
+        return {
+            "ok": True,
+            "status": decision,
+            "changeset_id": cid,
+            "undo_available": True,
+            "result": result,
+        }
 
     def _handle_mcp_tool_call(
         self, req_id: Any, params: dict[str, Any], *, session_id: str, lane: str
@@ -361,8 +425,12 @@ class PolicyGateway:
         if method == "initialize":
             res: dict[str, Any] = {
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sov-expert-gateway", "version": "0.1.0"},
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/ui": {}},
+                },
+                "serverInfo": {"name": "sov-expert-gateway", "version": "0.2.0"},
             }
             return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
         if method == "ping":
@@ -370,6 +438,25 @@ class PolicyGateway:
         if method == "tools/list":
             return json.dumps(
                 {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools()}}
+            )
+        if method == "resources/list":
+            return json.dumps(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"resources": self.list_resources()}}
+            )
+        if method == "resources/read":
+            uri = str(params.get("uri", ""))
+            try:
+                spec, html = self.pack.load_ui_resource(uri)
+            except (KeyError, ValueError) as exc:
+                return jsonrpc_err(req_id, -32002, str(exc))
+            return json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [{"uri": spec.uri, "mimeType": spec.mime_type, "text": html}]
+                    },
+                }
             )
         if method == "tools/call":
             return self._handle_mcp_tool_call(req_id, params, session_id=session_id, lane=lane)

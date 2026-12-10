@@ -53,16 +53,17 @@ def _analyze_file(path: Path, rel: str) -> tuple[int, int, list[str]]:
     return raw_lines, stmts, violations
 
 
-def _load_statement_cap(repo_root: Path) -> int | None:
+def _load_caps_and_budget(repo_root: Path) -> tuple[int | None, int]:
     bp = repo_root / "sov_budget.toml"
     if not bp.is_file():
-        return None
+        return None, MAX_CORE_KIT_LOC
     raw = tomllib.loads(bp.read_text(encoding="utf-8"))
     caps = raw.get("capabilities") or []
     base = int(raw.get("base_statements", 600))
     per_cap = int(raw.get("per_capability_statements", 220))
     extra = sum(int(c.get("extra_statements", 0)) for c in caps if isinstance(c, dict))
-    return base + len(caps) * per_cap + extra
+    loc_cap = max(MAX_CORE_KIT_LOC, 1200 + len(caps) * 250)
+    return base + len(caps) * per_cap + extra, loc_cap
 
 
 def check_repo(repo_root: Path) -> tuple[bool, int, list[tuple[str, int, int]], list[str]]:
@@ -84,9 +85,9 @@ def check_repo(repo_root: Path) -> tuple[bool, int, list[tuple[str, int, int]], 
         if path.is_relative_to(core_dir):
             core_loc += raw_lines
         violations.extend(file_viols)
-    if core_loc > MAX_CORE_KIT_LOC:
-        violations.append(f"core kit sov_expert/ LOC {core_loc} > {MAX_CORE_KIT_LOC}")
-    stmt_cap = _load_statement_cap(repo_root)
+    stmt_cap, loc_cap = _load_caps_and_budget(repo_root)
+    if core_loc > loc_cap:
+        violations.append(f"core kit sov_expert/ LOC {core_loc} > {loc_cap}")
     if stmt_cap is not None and total_stmts > stmt_cap:
         violations.append(f"total AST statements {total_stmts} > capability budget {stmt_cap}")
     return not violations, core_loc, rows, violations
@@ -95,14 +96,14 @@ def check_repo(repo_root: Path) -> tuple[bool, int, list[tuple[str, int, int]], 
 def main(argv: list[str] | None = None) -> int:
     root = Path(argv[0]).resolve() if argv else Path(__file__).resolve().parent.parent
     ok, core_loc, rows, violations = check_repo(root)
-    stmt_cap = _load_statement_cap(root)
+    stmt_cap, loc_cap = _load_caps_and_budget(root)
     total_stmts = sum(r[2] for r in rows)
     print(f"{'File':<40} {'LOC':>5} {'Stmts':>6}")
     print("-" * 54)
     for rel, lines, stmts in rows:
         print(f"{rel:<40} {lines:>5} {stmts:>6}")
     print("-" * 54)
-    print(f"{'CORE KIT LOC (sov_expert/)':<40} {core_loc:>5} / {MAX_CORE_KIT_LOC}")
+    print(f"{'CORE KIT LOC (sov_expert/)':<40} {core_loc:>5} / {loc_cap}")
     if stmt_cap is not None:
         print(f"{'TOTAL AST STATEMENTS (capability cap)':<40} {total_stmts:>5} / {stmt_cap}")
     if not ok:

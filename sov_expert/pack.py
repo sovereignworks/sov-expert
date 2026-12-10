@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import re
 import sys
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,8 +13,8 @@ import yaml
 
 MAX_INDEX_BYTES = 8192
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-_VALID_ACTIONS = frozenset({"allow", "confirm", "deny"})
-_ACTION_RANK = {"allow": 0, "confirm": 1, "deny": 2}
+_VALID_ACTIONS = frozenset({"allow", "reversible_write", "confirm", "deny"})
+_ACTION_RANK = {"allow": 0, "reversible_write": 1, "confirm": 2, "deny": 3}
 _TOP_FORBIDDEN_STATE = frozenset({"memory", "transcripts", "audit.log", "state.db"})
 _FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm")
 BUILTIN_TOOL_NAMES = frozenset(
@@ -45,12 +44,24 @@ class ServerSpec:
 
 
 @dataclass(frozen=True)
+class UiResourceSpec:
+    uri: str
+    name: str
+    description: str
+    path: Path
+    sha256: str
+    root: Path
+    mime_type: str = "text/html;profile=mcp-app"
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     server: str
     data_class: str
     description: str
     input_schema: dict[str, Any] = field(default_factory=dict)
+    ui_resource: str | None = None
 
 
 @dataclass(frozen=True)
@@ -74,9 +85,18 @@ class ExpertPack:
     index_bytes: int
     pack_sha256: str
     pack_roots: tuple[Path, ...] = ()
+    ui_resources: dict[str, UiResourceSpec] = field(default_factory=dict)
 
     def all_roots(self) -> tuple[Path, ...]:
         return self.pack_roots or (self.root,)
+
+    def load_ui_resource(self, uri: str) -> tuple[UiResourceSpec, str]:
+        if (entry := self.ui_resources.get(uri)) is None:
+            raise KeyError(f"Unknown UI resource: {uri}")
+        raw = _assert_within_root(entry.path, entry.root).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != entry.sha256:
+            raise PackValidationError(f"UI resource mutated after load: {uri}")
+        return entry, raw.decode("utf-8")
 
     def load_skill_body(self, name: str) -> str:
         if (entry := self.skills.get(name)) is None:
@@ -177,6 +197,9 @@ def _parse_tool_spec(
     dc = item.get("data_class")
     desc = item.get("description")
     schema = item.get("input_schema") or {"type": "object", "properties": {}}
+    ui_res = item.get("ui_resource")
+    if ui_res is not None and (not isinstance(ui_res, str) or not ui_res.startswith("ui://")):
+        raise PackValidationError(f"tools.yaml: tool {tname!r} ui_resource must start with ui://")
     if not (isinstance(tname, str) and tname.strip() and tname not in seen_tools):
         raise PackValidationError(f"tools.yaml: invalid or duplicate tool {tname!r}")
     if not isinstance(server, str) or (server != "builtin" and server not in servers):
@@ -187,10 +210,32 @@ def _parse_tool_spec(
         raise PackValidationError(f"tools.yaml: tool {tname!r} requires data_class and description")
     if not isinstance(schema, dict):
         raise PackValidationError(f"tools.yaml: tool {tname!r} input_schema must be a mapping")
-    return ToolSpec(tname, server, dc.strip(), desc.strip(), schema)
+    return ToolSpec(tname, server, dc.strip(), desc.strip(), schema, ui_res)
 
 
-def _load_tools(root: Path) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec]]:
+def _load_ui_resources(root: Path, raw_list: object) -> dict[str, UiResourceSpec]:
+    out: dict[str, UiResourceSpec] = {}
+    for item in raw_list if isinstance(raw_list, list) else ():
+        if not isinstance(item, dict):
+            raise PackValidationError("tools.yaml: ui_resource entry must be a mapping")
+        uri, name, rel_path = item.get("uri"), item.get("name"), item.get("path")
+        desc = str(item.get("description") or "").strip()
+        mime = str(item.get("mime_type") or "text/html;profile=mcp-app").strip()
+        if not (isinstance(uri, str) and uri.startswith("ui://") and uri not in out):
+            raise PackValidationError(f"tools.yaml: invalid or duplicate ui_resource {uri!r}")
+        if not (isinstance(name, str) and name.strip() and isinstance(rel_path, str) and rel_path):
+            raise PackValidationError(f"tools.yaml: ui_resource {uri!r} requires name and path")
+        target = _assert_within_root(root / rel_path, root)
+        if not target.is_file():
+            raise PackValidationError(f"tools.yaml: missing ui_resource file {rel_path!r}")
+        sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        out[uri] = UiResourceSpec(uri, name.strip(), desc, target, sha, root, mime)
+    return out
+
+
+def _load_tools(
+    root: Path,
+) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec], dict[str, UiResourceSpec]]:
     tp = root / "tools.yaml"
     if not tp.is_file():
         raise PackValidationError("Missing or invalid tools.yaml")
@@ -205,7 +250,8 @@ def _load_tools(root: Path) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec]]
     for item in raw.get("tools") or []:
         tspec = _parse_tool_spec(item, servers, tools)
         tools[tspec.name] = tspec
-    return servers, tools
+    ui_res = _load_ui_resources(root, raw.get("ui_resources"))
+    return servers, tools, ui_res
 
 
 def _load_policy(root: Path) -> PolicySpec:
@@ -256,7 +302,11 @@ def load_pack(pack_dir: str | Path) -> ExpertPack:
     pp = root / "persona.md"
     if not pp.is_file() or not (persona := pp.read_text(encoding="utf-8").strip()):
         raise PackValidationError("Missing or empty persona.md")
-    skills, (servers, tools), policy = _load_skills(root), _load_tools(root), _load_policy(root)
+    skills, (servers, tools, ui_res), policy = (
+        _load_skills(root),
+        _load_tools(root),
+        _load_policy(root),
+    )
     index_text = _render_index(persona, skills, tools)
     if (index_bytes := len(index_text.encode())) > policy.max_index_bytes:
         raise PackValidationError(
@@ -274,80 +324,12 @@ def load_pack(pack_dir: str | Path) -> ExpertPack:
         index_bytes,
         pack_sha,
         (root,),
+        ui_res,
     )
 
 
-def _merge_builtin_rules(p: ExpertPack, rules: dict[str, str]) -> None:
-    for bname in BUILTIN_TOOL_NAMES:
-        if bname not in p.policy.rules and bname not in p.tools:
-            continue
-        cand = p.policy.rules.get(bname, p.policy.default_action)
-        prev = rules.get(bname)
-        if prev is None or _ACTION_RANK[cand] > _ACTION_RANK[prev]:
-            rules[bname] = cand
+def compose_packs(pack_dirs: list[str | Path] | tuple[str | Path, ...]) -> ExpertPack:
+    """Re-exported multi-pack composer for backwards compatibility."""
+    from sov_expert.compose import compose_packs as _compose
 
-
-def _merge_pack_into_composite(
-    p: ExpertPack,
-    servers: dict[str, ServerSpec],
-    tools: dict[str, ToolSpec],
-    rules: dict[str, str],
-    skills: dict[str, SkillEntry],
-) -> None:
-    for sname, sspec in p.servers.items():
-        if sname in servers:
-            raise PackValidationError(f"Server collision across composed packs: {sname!r}")
-        servers[sname] = sspec
-    for tname, tspec in p.tools.items():
-        if tspec.server == "builtin" and tname in BUILTIN_TOOL_NAMES:
-            tools.setdefault(tname, tspec)
-            continue
-        if tname in tools:
-            raise PackValidationError(f"Tool collision across composed packs: {tname!r}")
-        tools[tname] = tspec
-        rules[tname] = p.policy.rules.get(tname, p.policy.default_action)
-    _merge_builtin_rules(p, rules)
-    for sk_name, sk in p.skills.items():
-        ns = f"{p.expert_id}/{sk_name}"
-        skills[ns] = SkillEntry(ns, sk.description, sk.path, sk.sha256, sk.root)
-
-
-def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
-    """Compose 1+ immutable SOV App packs into a Mega-App pack (most-restrictive builtin merge)."""
-    if not pack_dirs:
-        raise PackValidationError("At least one pack directory is required")
-    packs = [load_pack(d) for d in pack_dirs]
-    if len(packs) == 1:
-        return packs[0]
-    seen_ids: set[str] = set()
-    skills: dict[str, SkillEntry] = {}
-    servers: dict[str, ServerSpec] = {}
-    tools: dict[str, ToolSpec] = {}
-    rules: dict[str, str] = {}
-    audit_classes: set[str] = set()
-    personas: list[str] = []
-    h = hashlib.sha256()
-    for p in packs:
-        if p.expert_id in seen_ids:
-            raise PackValidationError(f"Duplicate expert pack in composition: {p.expert_id!r}")
-        seen_ids.add(p.expert_id)
-        _merge_pack_into_composite(p, servers, tools, rules, skills)
-        audit_classes.update(p.policy.audit_classes)
-        personas.append(f"## Domain: {p.expert_id}\n{p.persona}")
-        h.update(f"{p.expert_id}:{p.pack_sha256}\n".encode())
-    comp_persona = "\n\n".join(personas)
-    index_text = _render_index(comp_persona, skills, tools)
-    policy = PolicySpec("deny", frozenset(audit_classes), rules, MAX_INDEX_BYTES * len(packs))
-    return ExpertPack(
-        "+".join(p.expert_id for p in packs),
-        packs[0].root,
-        comp_persona,
-        skills,
-        servers,
-        tools,
-        policy,
-        index_text,
-        len(index_text.encode()),
-        h.hexdigest(),
-        tuple(p.root for p in packs),
-    )
+    return _compose(pack_dirs)
