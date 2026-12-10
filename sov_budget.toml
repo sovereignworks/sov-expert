@@ -1,0 +1,29 @@
+schema_version = 1
+mode = "capability_budget"
+
+# Capability-indexed AST statement budget for SOV Expert Kit (auto-scales per added capability;
+# enforced alongside scripts/size_gate.py and complexipy <= 15).
+base_statements = 600
+per_capability_statements = 220
+
+max_file_statements = 260
+max_func_statements = 65
+max_cognitive_complexity = 15
+max_test_file_lines = 500
+max_test_lines = 5000
+max_inline_blob_lines = 35
+min_clone_statements = 12
+forbid_multi_stmt_lines = true
+enforce_format = true
+exclude_paths = ["scripts"]
+
+capabilities = [
+  { id = "pack-and-composition", note = "Immutable Expert Pack loader & multi-pack Mega-App composition" },
+  { id = "state-and-scoping", note = "Separated SQLite+FTS5 state, work-product scoping, atomic migration, audit log" },
+  { id = "policy-gateway", note = "Deterministic host-side MCP Policy Gateway & confirmation tickets" },
+  { id = "acp-runtime", note = "Unified ACP v1 local agent & subprocess client" },
+  { id = "bwrap-sandbox", note = "Bubblewrap --unshare-net vendor CLI host & Unix-socket bridge" },
+  { id = "egress-proxy", note = "Host-side HTTPS CONNECT egress allowlist proxy" },
+  { id = "codex-app-bridge", note = "The Infinite Codex deterministic MCP bridge" },
+  { id = "sovworks-app-bridge", note = "SovWorks Control Plane deterministic MCP bridge" },
+]

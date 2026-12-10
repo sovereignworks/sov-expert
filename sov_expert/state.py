@@ -35,10 +35,12 @@ _MEM_TRIGGER_DDLS = (
 )
 _SCHEMA_SQL = (
     "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;\n"
-    + _MEM_TABLE_DDL + ";\n"
+    + _MEM_TABLE_DDL
+    + ";\n"
     + "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
     "key, content, tags, content='memories', content_rowid='id');\n"
-    + ";\n".join(_MEM_TRIGGER_DDLS) + ";\n"
+    + ";\n".join(_MEM_TRIGGER_DDLS)
+    + ";\n"
     + """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY, expert_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '', active_lane TEXT NOT NULL,
@@ -109,7 +111,9 @@ class StateStore:
         self, db_path: str | Path, pack_root: Path | None = None, pack_roots: Sequence[Path] = ()
     ) -> None:
         self.db_path = Path(db_path)
-        assert_outside_packs(self.db_path, [*pack_roots, *([pack_root] if pack_root is not None else [])])
+        assert_outside_packs(
+            self.db_path, [*pack_roots, *([pack_root] if pack_root is not None else [])]
+        )
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -126,7 +130,9 @@ class StateStore:
     def _needs_v1_migration(self) -> bool:
         if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone():
             return True
-        return any("scope" not in self._table_columns(t) for t in ("sessions", "audit_log", "memories"))
+        return any(
+            "scope" not in self._table_columns(t) for t in ("sessions", "audit_log", "memories")
+        )
 
     def _migrate_v1_if_needed(self) -> None:
         # Fast unlocked pre-check so read-only CLI commands don't contend for a write lock on v1.1 DBs.
@@ -135,14 +141,18 @@ class StateStore:
         # Uses default legacy isolation_level where explicit BEGIN IMMEDIATE starts an atomic write tx.
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories_v1'").fetchone():
+            if self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='memories_v1'"
+            ).fetchone():
                 raise StateError(
                     "Interrupted migration detected: table memories_v1 exists. "
                     "Inspect memories_v1 and recover rows into memories before dropping memories_v1."
                 )
             for tbl in ("sessions", "audit_log"):
                 if "scope" not in self._table_columns(tbl):
-                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
+                    self._conn.execute(
+                        f"ALTER TABLE {tbl} ADD COLUMN scope TEXT NOT NULL DEFAULT ''"
+                    )
             if "scope" not in self._table_columns("memories"):
                 for stmt in (
                     "DROP TRIGGER IF EXISTS memories_ai",
@@ -173,7 +183,9 @@ class StateStore:
         self._conn.close()
 
     def tail_audit(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        rows = self._conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
     def add_memory(
@@ -187,9 +199,12 @@ class StateStore:
                 "content=excluded.content, tags=excluded.tags, updated_at=excluded.updated_at",
                 (expert_id, ns, ck, content.strip(), tags.strip(), now, now),
             )
-        return dict(self._conn.execute(
-            "SELECT * FROM memories WHERE expert_id=? AND scope=? AND key=?", (expert_id, ns, ck)
-        ).fetchone())
+        return dict(
+            self._conn.execute(
+                "SELECT * FROM memories WHERE expert_id=? AND scope=? AND key=?",
+                (expert_id, ns, ck),
+            ).fetchone()
+        )
 
     def search_memory(
         self, expert_id: str, query: str, limit: int = 10, *, scope: str = ""
@@ -213,22 +228,40 @@ class StateStore:
 
     def export_memories_markdown(self, expert_id: str, *, scope: str | None = None) -> str:
         anc = scope_ancestors(scope) if scope is not None else None
-        where = f"expert_id=? AND scope IN ({','.join('?' for _ in anc)})" if anc is not None else "expert_id=?"
+        where = (
+            f"expert_id=? AND scope IN ({','.join('?' for _ in anc)})"
+            if anc is not None
+            else "expert_id=?"
+        )
         rows = self._conn.execute(
             f"SELECT scope, key, content, tags, updated_at FROM memories WHERE {where} ORDER BY scope, key",
             [expert_id, *anc] if anc is not None else [expert_id],
         ).fetchall()
         lines = [f"# Expert Memory Export: {expert_id}", ""]
         for r in rows:
-            sc, tag = (f" [{r['scope']}]" if r["scope"] else ""), (f" `{r['tags']}`" if r["tags"] else "")
-            lines.extend([f"## {r['key']}{sc}{tag}", f"_Updated: {r['updated_at']}_", "", r["content"], ""])
+            sc, tag = (
+                (f" [{r['scope']}]" if r["scope"] else ""),
+                (f" `{r['tags']}`" if r["tags"] else ""),
+            )
+            lines.extend(
+                [f"## {r['key']}{sc}{tag}", f"_Updated: {r['updated_at']}_", "", r["content"], ""]
+            )
         return "\n".join(lines).strip() + "\n"
 
     def create_session(
-        self, expert_id: str, active_lane: str, *, pack_sha256: str = "",
-        session_id: str | None = None, scope: str = "",
+        self,
+        expert_id: str,
+        active_lane: str,
+        *,
+        pack_sha256: str = "",
+        session_id: str | None = None,
+        scope: str = "",
     ) -> dict[str, Any]:
-        sid, now, ns = session_id or f"ses_{uuid.uuid4().hex[:12]}", _now().isoformat(), normalize_scope(scope)
+        sid, now, ns = (
+            session_id or f"ses_{uuid.uuid4().hex[:12]}",
+            _now().isoformat(),
+            normalize_scope(scope),
+        )
         with self._conn:
             self._conn.execute(
                 "INSERT INTO sessions(session_id, expert_id, scope, active_lane, pack_sha256, "
@@ -237,8 +270,12 @@ class StateStore:
             )
         return self.get_session(sid)
 
-    def get_session(self, session_id: str, *, expected_expert_id: str | None = None) -> dict[str, Any]:
-        row = self._conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+    def get_session(
+        self, session_id: str, *, expected_expert_id: str | None = None
+    ) -> dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT * FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
         if row is None:
             raise StateError(f"Unknown session: {session_id}")
         if expected_expert_id is not None and row["expert_id"] != expected_expert_id:
@@ -246,16 +283,30 @@ class StateStore:
         return dict(row)
 
     def append_turn(
-        self, session_id: str, role: str, lane: str, content: str, tool_calls: list[dict[str, Any]] | None = None
+        self,
+        session_id: str,
+        role: str,
+        lane: str,
+        content: str,
+        tool_calls: list[dict[str, Any]] | None = None,
     ) -> int:
         now = _now().isoformat()
         with self._conn:
             cur = self._conn.execute(
                 "INSERT INTO transcripts(session_id, role, lane, content, tool_calls_json, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, role, lane, content, json.dumps(tool_calls or [], sort_keys=True), now),
+                (
+                    session_id,
+                    role,
+                    lane,
+                    content,
+                    json.dumps(tool_calls or [], sort_keys=True),
+                    now,
+                ),
             )
-            self._conn.execute("UPDATE sessions SET updated_at=? WHERE session_id=?", (now, session_id))
+            self._conn.execute(
+                "UPDATE sessions SET updated_at=? WHERE session_id=?", (now, session_id)
+            )
             return int(cur.lastrowid or 0)
 
     def get_turns(
@@ -266,8 +317,13 @@ class StateStore:
             "SELECT * FROM (SELECT * FROM transcripts WHERE session_id=? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
             (session_id, limit),
         ).fetchall()
-        return [{**{k: v for k, v in dict(r).items() if k != "tool_calls_json"},
-                 "tool_calls": json.loads(r["tool_calls_json"])} for r in rows]
+        return [
+            {
+                **{k: v for k, v in dict(r).items() if k != "tool_calls_json"},
+                "tool_calls": json.loads(r["tool_calls_json"]),
+            }
+            for r in rows
+        ]
 
     def build_handoff_brief(self, session_id: str, max_bytes: int = MAX_BRIEF_BYTES) -> str:
         sess = self.get_session(session_id)
@@ -275,11 +331,17 @@ class StateStore:
             f"Session Handle: {session_id} | Scope: {sess['scope'] or 'global'}",
             f"Expert: {sess['expert_id']} | Previous Lane: {sess['active_lane']}",
             "Recent Turn Highlights:",
-            *[f"- [{t['role']}/{t['lane']}] {' '.join(str(t['content']).split())[:180]}"
-              for t in self.get_turns(session_id, limit=6)],
+            *[
+                f"- [{t['role']}/{t['lane']}] {' '.join(str(t['content']).split())[:180]}"
+                for t in self.get_turns(session_id, limit=6)
+            ],
         ]
         enc = "\n".join(lines).encode()
-        return (enc[: max_bytes - 3].decode("utf-8", errors="ignore") + "...") if len(enc) > max_bytes else enc.decode()
+        return (
+            (enc[: max_bytes - 3].decode("utf-8", errors="ignore") + "...")
+            if len(enc) > max_bytes
+            else enc.decode()
+        )
 
     def update_session_lane(self, session_id: str, new_lane: str) -> dict[str, Any]:
         brief, now = self.build_handoff_brief(session_id), _now().isoformat()
@@ -291,21 +353,49 @@ class StateStore:
         return self.get_session(session_id)
 
     def record_audit(
-        self, *, expert_id: str, session_id: str, lane: str, tool_name: str, data_class: str,
-        decision: str, args_sha256: str, ticket_id: str | None = None, detail: str = "", scope: str = "",
+        self,
+        *,
+        expert_id: str,
+        session_id: str,
+        lane: str,
+        tool_name: str,
+        data_class: str,
+        decision: str,
+        args_sha256: str,
+        ticket_id: str | None = None,
+        detail: str = "",
+        scope: str = "",
     ) -> int:
         with self._conn:
             cur = self._conn.execute(
                 "INSERT INTO audit_log(ts, expert_id, scope, session_id, lane, tool_name, data_class, "
                 "decision, args_sha256, ticket_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (_now().isoformat(), expert_id, scope, session_id, lane, tool_name, data_class,
-                 decision, args_sha256, ticket_id, detail),
+                (
+                    _now().isoformat(),
+                    expert_id,
+                    scope,
+                    session_id,
+                    lane,
+                    tool_name,
+                    data_class,
+                    decision,
+                    args_sha256,
+                    ticket_id,
+                    detail,
+                ),
             )
             return int(cur.lastrowid or 0)
 
     def create_confirmation(
-        self, *, expert_id: str, session_id: str, tool_name: str,
-        args_json: str, args_sha256: str, summary: str, ttl_s: int = DEFAULT_TICKET_TTL_S,
+        self,
+        *,
+        expert_id: str,
+        session_id: str,
+        tool_name: str,
+        args_json: str,
+        args_sha256: str,
+        summary: str,
+        ttl_s: int = DEFAULT_TICKET_TTL_S,
     ) -> dict[str, Any]:
         tid, now = f"cfm_{uuid.uuid4().hex[:12]}", _now()
         exp = (now + timedelta(seconds=ttl_s)).isoformat()
@@ -313,18 +403,34 @@ class StateStore:
             self._conn.execute(
                 "INSERT INTO confirmations(ticket_id, expert_id, session_id, tool_name, args_json, "
                 "args_sha256, summary, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-                (tid, expert_id, session_id, tool_name, args_json, args_sha256, summary, now.isoformat(), exp),
+                (
+                    tid,
+                    expert_id,
+                    session_id,
+                    tool_name,
+                    args_json,
+                    args_sha256,
+                    summary,
+                    now.isoformat(),
+                    exp,
+                ),
             )
         return self.get_confirmation(tid)
 
     def get_confirmation(self, ticket_id: str) -> dict[str, Any]:
-        row = self._conn.execute("SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)).fetchone()
+        row = self._conn.execute(
+            "SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)
+        ).fetchone()
         if row is None:
             raise StateError(f"Unknown confirmation ticket: {ticket_id}")
         return {**dict(row), "args": json.loads(row["args_json"])}
 
     def list_confirmations(self, status: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM confirmations " + ("WHERE status=? " if status else "") + "ORDER BY created_at DESC"
+        sql = (
+            "SELECT * FROM confirmations "
+            + ("WHERE status=? " if status else "")
+            + "ORDER BY created_at DESC"
+        )
         rows = self._conn.execute(sql, (status,) if status else ()).fetchall()
         return [{**dict(r), "args": json.loads(r["args_json"])} for r in rows]
 
@@ -342,15 +448,29 @@ class StateStore:
             )
             if cur.rowcount != 1:
                 raise StateError(f"Ticket {ticket_id} is not pending, expired, or missing")
-            row = self._conn.execute("SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)).fetchone()
-            srow = self._conn.execute("SELECT scope FROM sessions WHERE session_id=?", (row["session_id"],)).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM confirmations WHERE ticket_id=?", (ticket_id,)
+            ).fetchone()
+            srow = self._conn.execute(
+                "SELECT scope FROM sessions WHERE session_id=?", (row["session_id"],)
+            ).fetchone()
             scope = str(srow["scope"]) if srow is not None else ""
             self._conn.execute(
                 "INSERT INTO audit_log(ts, expert_id, scope, session_id, lane, tool_name, data_class, "
                 "decision, args_sha256, ticket_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (now, row["expert_id"], scope, row["session_id"], f"human:{resolved_by.strip()}",
-                 row["tool_name"], "confirmation", f"CONFIRMATION_{decision.upper()}",
-                 row["args_sha256"], ticket_id, note.strip()),
+                (
+                    now,
+                    row["expert_id"],
+                    scope,
+                    row["session_id"],
+                    f"human:{resolved_by.strip()}",
+                    row["tool_name"],
+                    "confirmation",
+                    f"CONFIRMATION_{decision.upper()}",
+                    row["args_sha256"],
+                    ticket_id,
+                    note.strip(),
+                ),
             )
         return self.get_confirmation(ticket_id)
 

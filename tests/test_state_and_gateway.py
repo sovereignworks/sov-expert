@@ -28,8 +28,13 @@ def test_state_store_isolation_append_only_audit_and_fts5(tmp_path: Path) -> Non
         assert "## protagonist `cast`" in st.export_memories_markdown("codex-sage")
 
         st.record_audit(
-            expert_id="codex-sage", session_id="s1", lane="local", tool_name="t",
-            data_class="c", decision="ALLOWED", args_sha256="a" * 64,
+            expert_id="codex-sage",
+            session_id="s1",
+            lane="local",
+            tool_name="t",
+            data_class="c",
+            decision="ALLOWED",
+            args_sha256="a" * 64,
         )
         # SQLite BEFORE UPDATE / BEFORE DELETE triggers MUST enforce true append-only audit_log.
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
@@ -50,8 +55,10 @@ def test_gateway_full_args_session_bound_expiring_tickets_and_failure_audit(tmp_
             st,
             handlers={
                 "codex.list_stories": lambda _a: {"stories": [{"id": 1}]},
-                "codex.create_scene_draft": lambda a: (calls.append(a) or {"scene": {"id": 99}}),
-                "codex.get_story_tree": lambda _a: (_ for _ in ()).throw(RuntimeError("upstream down")),
+                "codex.create_scene_draft": lambda a: calls.append(a) or {"scene": {"id": 99}},
+                "codex.get_story_tree": lambda _a: (_ for _ in ()).throw(
+                    RuntimeError("upstream down")
+                ),
             },
         )
 
@@ -77,29 +84,49 @@ def test_gateway_full_args_session_bound_expiring_tickets_and_failure_audit(tmp_
         # 5. Approve -> writes CONFIRMATION_APPROVED to audit_log; cross-session & tampered args rejected!
         st.resolve_confirmation(tid, "approved", resolved_by="mark", note="looks good")
         cross_ses = gw.call_tool(
-            "codex.create_scene_draft", big_args, session_id=s2, lane="local", confirmation_ticket_id=tid
+            "codex.create_scene_draft",
+            big_args,
+            session_id=s2,
+            lane="local",
+            confirmation_ticket_id=tid,
         )
         assert cross_ses["status"] == "CONFIRMATION_INVALID" and calls == []
         tampered = gw.call_tool(
-            "codex.create_scene_draft", {**big_args, "title": "Other"},
-            session_id=s1, lane="local", confirmation_ticket_id=tid,
+            "codex.create_scene_draft",
+            {**big_args, "title": "Other"},
+            session_id=s1,
+            lane="local",
+            confirmation_ticket_id=tid,
         )
         assert tampered["status"] == "CONFIRMATION_INVALID" and calls == []
 
         # 6. Matching session + args succeeds ONCE, replay rejected!
         ok = gw.call_tool(
-            "codex.create_scene_draft", big_args, session_id=s1, lane="local", confirmation_ticket_id=tid
+            "codex.create_scene_draft",
+            big_args,
+            session_id=s1,
+            lane="local",
+            confirmation_ticket_id=tid,
         )
         assert ok["ok"] is True and ok["status"] == "ALLOWED_CONFIRMED" and len(calls) == 1
         replay = gw.call_tool(
-            "codex.create_scene_draft", big_args, session_id=s1, lane="local", confirmation_ticket_id=tid
+            "codex.create_scene_draft",
+            big_args,
+            session_id=s1,
+            lane="local",
+            confirmation_ticket_id=tid,
         )
         assert replay["status"] == "CONFIRMATION_INVALID" and len(calls) == 1
 
         # 7. Expired ticket cannot be approved or consumed.
         exp_t = st.create_confirmation(
-            expert_id=pack.expert_id, session_id=s1, tool_name="codex.create_scene_draft",
-            args_json="{}", args_sha256="b" * 64, summary="expired", ttl_s=-5,
+            expert_id=pack.expert_id,
+            session_id=s1,
+            tool_name="codex.create_scene_draft",
+            args_json="{}",
+            args_sha256="b" * 64,
+            summary="expired",
+            ttl_s=-5,
         )
         with pytest.raises(StateError, match="expired"):
             st.resolve_confirmation(exp_t["ticket_id"], "approved", resolved_by="mark")
@@ -112,8 +139,14 @@ def test_gateway_full_args_session_bound_expiring_tickets_and_failure_audit(tmp_
         assert cross_hist["ok"] is False and cross_hist["status"] == "EXECUTION_FAILED"
 
         decisions = [e["decision"] for e in st.tail_audit(30)]
-        assert {"DENY_UNDECLARED", "ALLOWED_PRIVATE_READ", "EXECUTION_FAILED",
-                "REQUIRES_CONFIRMATION", "CONFIRMATION_APPROVED", "ALLOWED_CONFIRMED"}.issubset(decisions)
+        assert {
+            "DENY_UNDECLARED",
+            "ALLOWED_PRIVATE_READ",
+            "EXECUTION_FAILED",
+            "REQUIRES_CONFIRMATION",
+            "CONFIRMATION_APPROVED",
+            "ALLOWED_CONFIRMED",
+        }.issubset(decisions)
 
 
 def test_gateway_mcp_stdio_notifications_non_dict_ping_and_ticket_flow(tmp_path: Path) -> None:
@@ -122,21 +155,40 @@ def test_gateway_mcp_stdio_notifications_non_dict_ping_and_ticket_flow(tmp_path:
         sid = st.create_session(pack.expert_id, "acp-client")["session_id"]
         gw = PolicyGateway(pack, st)
         stdin = io.StringIO(
-            "\n".join([
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),  # no response!
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-                "[]",  # non-dict -> -32600, must not crash
-                "{bad",  # malformed -> -32700, must not crash
-                json.dumps({
-                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                    "params": {"name": "expert.load_skill", "arguments": {"name": "nonexistent"}},
-                }),  # KeyError -> structured EXECUTION_FAILED, must not crash!
-                json.dumps({
-                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                    "params": {"name": "expert.load_skill", "arguments": {"name": "outline-negotiation"}},
-                }),
-            ]) + "\n"
+            "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),  # no response!
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+                    "[]",  # non-dict -> -32600, must not crash
+                    "{bad",  # malformed -> -32700, must not crash
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "expert.load_skill",
+                                "arguments": {"name": "nonexistent"},
+                            },
+                        }
+                    ),  # KeyError -> structured EXECUTION_FAILED, must not crash!
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "expert.load_skill",
+                                "arguments": {"name": "outline-negotiation"},
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n"
         )
         stdout = io.StringIO()
         gw.serve_mcp_stdio(session_id=sid, lane="acp-client", stdin=stdin, stdout=stdout)
@@ -145,5 +197,8 @@ def test_gateway_mcp_stdio_notifications_non_dict_ping_and_ticket_flow(tmp_path:
         assert lines[1]["id"] == 2 and lines[1]["result"] == {}
         assert lines[2]["error"]["code"] == -32600
         assert lines[3]["error"]["code"] == -32700
-        assert lines[4]["id"] == 3 and lines[4]["result"]["structuredContent"]["status"] == "EXECUTION_FAILED"
+        assert (
+            lines[4]["id"] == 3
+            and lines[4]["result"]["structuredContent"]["status"] == "EXECUTION_FAILED"
+        )
         assert lines[5]["id"] == 4 and lines[5]["result"]["structuredContent"]["ok"] is True

@@ -21,13 +21,19 @@ def is_public_ip(ip_str: str) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     return bool(addr.is_global) and not (
-        addr.is_private or addr.is_loopback or addr.is_link_local
-        or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
     )
 
 
 def _default_resolve(host: str, port: int) -> list[str]:
-    return list(dict.fromkeys(str(i[4][0]) for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+    return list(
+        dict.fromkeys(str(i[4][0]) for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+    )
 
 
 def _pump(src: socket.socket, dst: socket.socket) -> None:
@@ -45,13 +51,21 @@ class EgressAllowlistProxy:
     """Unix-socket HTTPS CONNECT proxy enforcing exact host allowlist + public-IP-only dialing."""
 
     def __init__(
-        self, sock_path: Path, allowed_hosts: tuple[str, ...], *, allowed_ports: tuple[int, ...] = (443,),
-        timeout_s: float = 15.0, resolve_fn: ResolveFn | None = None, dial_fn: DialFn | None = None,
+        self,
+        sock_path: Path,
+        allowed_hosts: tuple[str, ...],
+        *,
+        allowed_ports: tuple[int, ...] = (443,),
+        timeout_s: float = 15.0,
+        resolve_fn: ResolveFn | None = None,
+        dial_fn: DialFn | None = None,
     ) -> None:
         self.allowed_hosts = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
         self.allowed_ports, self.timeout_s = frozenset(allowed_ports), timeout_s
         self._resolve = resolve_fn or _default_resolve
-        self._dial = dial_fn or (lambda ip, port, to: socket.create_connection((ip, port), timeout=to))
+        self._dial = dial_fn or (
+            lambda ip, port, to: socket.create_connection((ip, port), timeout=to)
+        )
         self._srv = UnixSocketServer(sock_path, self._handle)
 
     def _handle(self, conn: socket.socket) -> None:

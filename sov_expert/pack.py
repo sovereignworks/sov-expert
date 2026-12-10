@@ -103,7 +103,9 @@ def _split_frontmatter(raw: str, path: Path) -> tuple[dict[str, Any], str]:
     lines = raw.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise PackValidationError(f"{path}: SKILL.md must start with YAML frontmatter '---'")
-    if (end_idx := next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)) is None:
+    if (
+        end_idx := next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    ) is None:
         raise PackValidationError(f"{path}: unclosed YAML frontmatter")
     if not isinstance(loaded := yaml.safe_load("".join(lines[1:end_idx])), dict):
         raise PackValidationError(f"{path}: frontmatter must be a YAML mapping")
@@ -117,7 +119,9 @@ def _check_immutability_and_hash(root: Path) -> str:
         rel = item.relative_to(root)
         is_top_state = len(rel.parts) == 1 and rel.name in _TOP_FORBIDDEN_STATE
         if is_top_state or item.name.endswith(_FORBIDDEN_SUFFIXES):
-            raise PackValidationError(f"Pack must be immutable config; forbidden runtime state: {rel}")
+            raise PackValidationError(
+                f"Pack must be immutable config; forbidden runtime state: {rel}"
+            )
         if item.is_file():
             h.update(rel.as_posix().encode("utf-8") + b"\x00" + item.read_bytes() + b"\x00")
     return h.hexdigest()
@@ -140,56 +144,87 @@ def _load_skills(root: Path) -> dict[str, SkillEntry]:
             raise PackValidationError(f"{sf}: invalid skill name {name!r} for dir {child.name!r}")
         if not isinstance(desc, str) or not desc.strip():
             raise PackValidationError(f"{sf}: skill description must be non-empty")
-        result[name] = SkillEntry(name, desc.strip(), sf, hashlib.sha256(raw_bytes).hexdigest(), root)
+        result[name] = SkillEntry(
+            name, desc.strip(), sf, hashlib.sha256(raw_bytes).hexdigest(), root
+        )
     return result
+
+
+def _parse_server_spec(root: Path, sname: object, sdata: object) -> ServerSpec:
+    if not isinstance(sname, str) or not isinstance(sdata, dict):
+        raise PackValidationError(f"tools.yaml: invalid server {sname!r}")
+    cmd = sdata.get("command")
+    env_allow = sdata.get("env_allowlist") or []
+    cwd = sdata.get("cwd")
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        raise PackValidationError(f"tools.yaml: server {sname!r} requires string list command")
+    if not (isinstance(env_allow, list) and all(isinstance(x, str) for x in env_allow)):
+        raise PackValidationError(f"tools.yaml: invalid env_allowlist for {sname!r}")
+    if cwd is not None and not isinstance(cwd, str):
+        raise PackValidationError(f"tools.yaml: invalid cwd for {sname!r}")
+    anchored_cwd = str((root / cwd).resolve()) if cwd is not None else str(root)
+    cmd0 = sys.executable if cmd[0] in ("python3", "{python}") else cmd[0]
+    return ServerSpec(sname, (cmd0, *cmd[1:]), tuple(env_allow), anchored_cwd)
+
+
+def _parse_tool_spec(
+    item: object, servers: dict[str, ServerSpec], seen_tools: dict[str, ToolSpec]
+) -> ToolSpec:
+    if not isinstance(item, dict):
+        raise PackValidationError("tools.yaml: tool entry must be a mapping")
+    tname = item.get("name")
+    server = item.get("server")
+    dc = item.get("data_class")
+    desc = item.get("description")
+    schema = item.get("input_schema") or {"type": "object", "properties": {}}
+    if not (isinstance(tname, str) and tname.strip() and tname not in seen_tools):
+        raise PackValidationError(f"tools.yaml: invalid or duplicate tool {tname!r}")
+    if not isinstance(server, str) or (server != "builtin" and server not in servers):
+        raise PackValidationError(f"tools.yaml: tool {tname!r} references unknown server")
+    if server == "builtin" and tname not in BUILTIN_TOOL_NAMES:
+        raise PackValidationError(f"tools.yaml: tool {tname!r} is not a real builtin tool")
+    if not (isinstance(dc, str) and dc.strip() and isinstance(desc, str) and desc.strip()):
+        raise PackValidationError(f"tools.yaml: tool {tname!r} requires data_class and description")
+    if not isinstance(schema, dict):
+        raise PackValidationError(f"tools.yaml: tool {tname!r} input_schema must be a mapping")
+    return ToolSpec(tname, server, dc.strip(), desc.strip(), schema)
 
 
 def _load_tools(root: Path) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec]]:
     tp = root / "tools.yaml"
-    if not tp.is_file() or not isinstance(raw := yaml.safe_load(tp.read_text(encoding="utf-8")), dict):
+    if not tp.is_file():
+        raise PackValidationError("Missing or invalid tools.yaml")
+    raw = yaml.safe_load(tp.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
         raise PackValidationError("Missing or invalid tools.yaml")
     servers: dict[str, ServerSpec] = {}
     for sname, sdata in (raw.get("servers") or {}).items():
-        if not isinstance(sname, str) or not isinstance(sdata, dict):
-            raise PackValidationError(f"tools.yaml: invalid server {sname!r}")
-        cmd, env_allow, cwd = sdata.get("command"), sdata.get("env_allowlist") or [], sdata.get("cwd")
-        if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
-            raise PackValidationError(f"tools.yaml: server {sname!r} requires string list command")
-        if not (isinstance(env_allow, list) and all(isinstance(x, str) for x in env_allow)):
-            raise PackValidationError(f"tools.yaml: invalid env_allowlist for {sname!r}")
-        if cwd is not None and not isinstance(cwd, str):
-            raise PackValidationError(f"tools.yaml: invalid cwd for {sname!r}")
-        anchored_cwd = str((root / cwd).resolve()) if cwd is not None else str(root)
-        cmd0 = sys.executable if cmd[0] in ("python3", "{python}") else cmd[0]
-        servers[sname] = ServerSpec(sname, (cmd0, *cmd[1:]), tuple(env_allow), anchored_cwd)
+        spec = _parse_server_spec(root, sname, sdata)
+        servers[spec.name] = spec
     tools: dict[str, ToolSpec] = {}
     for item in raw.get("tools") or []:
-        if not isinstance(item, dict):
-            raise PackValidationError("tools.yaml: tool entry must be a mapping")
-        tname, server, dc, desc = item.get("name"), item.get("server"), item.get("data_class"), item.get("description")
-        schema = item.get("input_schema") or {"type": "object", "properties": {}}
-        if not (isinstance(tname, str) and tname.strip() and tname not in tools):
-            raise PackValidationError(f"tools.yaml: invalid or duplicate tool {tname!r}")
-        if not isinstance(server, str) or (server != "builtin" and server not in servers):
-            raise PackValidationError(f"tools.yaml: tool {tname!r} references unknown server")
-        if server == "builtin" and tname not in BUILTIN_TOOL_NAMES:
-            raise PackValidationError(f"tools.yaml: tool {tname!r} is not a real builtin tool")
-        if not (isinstance(dc, str) and dc.strip() and isinstance(desc, str) and desc.strip()):
-            raise PackValidationError(f"tools.yaml: tool {tname!r} requires data_class and description")
-        if not isinstance(schema, dict):
-            raise PackValidationError(f"tools.yaml: tool {tname!r} input_schema must be a mapping")
-        tools[tname] = ToolSpec(tname, server, dc.strip(), desc.strip(), schema)
+        tspec = _parse_tool_spec(item, servers, tools)
+        tools[tspec.name] = tspec
     return servers, tools
 
 
 def _load_policy(root: Path) -> PolicySpec:
     pp = root / "policy.yaml"
-    if not pp.is_file() or not isinstance(raw := yaml.safe_load(pp.read_text(encoding="utf-8")), dict):
+    if not pp.is_file() or not isinstance(
+        raw := yaml.safe_load(pp.read_text(encoding="utf-8")), dict
+    ):
         raise PackValidationError("Missing or invalid policy.yaml")
-    default_action, max_bytes = raw.get("default_action", "deny"), raw.get("max_index_bytes", MAX_INDEX_BYTES)
+    default_action, max_bytes = (
+        raw.get("default_action", "deny"),
+        raw.get("max_index_bytes", MAX_INDEX_BYTES),
+    )
     if default_action not in ("deny", "confirm"):
         raise PackValidationError("policy.yaml: default_action must be 'deny' or 'confirm'")
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not (1 <= max_bytes <= MAX_INDEX_BYTES):
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or not (1 <= max_bytes <= MAX_INDEX_BYTES)
+    ):
         raise PackValidationError(f"policy.yaml: max_index_bytes must be 1..{MAX_INDEX_BYTES}")
     audit_raw = raw.get("audit_classes") or []
     if not isinstance(audit_raw, list) or not all(isinstance(x, str) for x in audit_raw):
@@ -206,7 +241,9 @@ def _render_index(persona: str, skills: dict[str, SkillEntry], tools: dict[str, 
     lines = [persona, "", "## Available Skills (load lazily via expert.load_skill)"]
     lines.extend([f"- {s.name}: {s.description}" for s in skills.values()] or ["- (none)"])
     lines.extend(["", "## Declared Tools"])
-    lines.extend([f"- {t.name} [{t.data_class}]: {t.description}" for t in tools.values()] or ["- (none)"])
+    lines.extend(
+        [f"- {t.name} [{t.data_class}]: {t.description}" for t in tools.values()] or ["- (none)"]
+    )
     return "\n".join(lines).strip() + "\n"
 
 
@@ -222,10 +259,57 @@ def load_pack(pack_dir: str | Path) -> ExpertPack:
     skills, (servers, tools), policy = _load_skills(root), _load_tools(root), _load_policy(root)
     index_text = _render_index(persona, skills, tools)
     if (index_bytes := len(index_text.encode())) > policy.max_index_bytes:
-        raise PackValidationError(f"Pack index {index_bytes} bytes, exceeding limit {policy.max_index_bytes}")
+        raise PackValidationError(
+            f"Pack index {index_bytes} bytes, exceeding limit {policy.max_index_bytes}"
+        )
     return ExpertPack(
-        expert_id, root, persona, skills, servers, tools, policy, index_text, index_bytes, pack_sha, (root,)
+        expert_id,
+        root,
+        persona,
+        skills,
+        servers,
+        tools,
+        policy,
+        index_text,
+        index_bytes,
+        pack_sha,
+        (root,),
     )
+
+
+def _merge_builtin_rules(p: ExpertPack, rules: dict[str, str]) -> None:
+    for bname in BUILTIN_TOOL_NAMES:
+        if bname not in p.policy.rules and bname not in p.tools:
+            continue
+        cand = p.policy.rules.get(bname, p.policy.default_action)
+        prev = rules.get(bname)
+        if prev is None or _ACTION_RANK[cand] > _ACTION_RANK[prev]:
+            rules[bname] = cand
+
+
+def _merge_pack_into_composite(
+    p: ExpertPack,
+    servers: dict[str, ServerSpec],
+    tools: dict[str, ToolSpec],
+    rules: dict[str, str],
+    skills: dict[str, SkillEntry],
+) -> None:
+    for sname, sspec in p.servers.items():
+        if sname in servers:
+            raise PackValidationError(f"Server collision across composed packs: {sname!r}")
+        servers[sname] = sspec
+    for tname, tspec in p.tools.items():
+        if tspec.server == "builtin" and tname in BUILTIN_TOOL_NAMES:
+            tools.setdefault(tname, tspec)
+            continue
+        if tname in tools:
+            raise PackValidationError(f"Tool collision across composed packs: {tname!r}")
+        tools[tname] = tspec
+        rules[tname] = p.policy.rules.get(tname, p.policy.default_action)
+    _merge_builtin_rules(p, rules)
+    for sk_name, sk in p.skills.items():
+        ns = f"{p.expert_id}/{sk_name}"
+        skills[ns] = SkillEntry(ns, sk.description, sk.path, sk.sha256, sk.root)
 
 
 def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
@@ -236,33 +320,18 @@ def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
     if len(packs) == 1:
         return packs[0]
     seen_ids: set[str] = set()
-    skills, servers, tools, rules, audit_classes = {}, {}, {}, {}, set()
-    personas, h = [], hashlib.sha256()
+    skills: dict[str, SkillEntry] = {}
+    servers: dict[str, ServerSpec] = {}
+    tools: dict[str, ToolSpec] = {}
+    rules: dict[str, str] = {}
+    audit_classes: set[str] = set()
+    personas: list[str] = []
+    h = hashlib.sha256()
     for p in packs:
         if p.expert_id in seen_ids:
             raise PackValidationError(f"Duplicate expert pack in composition: {p.expert_id!r}")
         seen_ids.add(p.expert_id)
-        for sname, sspec in p.servers.items():
-            if sname in servers:
-                raise PackValidationError(f"Server collision across composed packs: {sname!r}")
-            servers[sname] = sspec
-        for tname, tspec in p.tools.items():
-            if tspec.server == "builtin" and tname in BUILTIN_TOOL_NAMES:
-                tools.setdefault(tname, tspec)
-                continue
-            if tname in tools:
-                raise PackValidationError(f"Tool collision across composed packs: {tname!r}")
-            tools[tname] = tspec
-            rules[tname] = p.policy.rules.get(tname, p.policy.default_action)
-        for bname in BUILTIN_TOOL_NAMES:
-            if bname in p.policy.rules or bname in p.tools:
-                cand = p.policy.rules.get(bname, p.policy.default_action)
-                prev = rules.get(bname)
-                if prev is None or _ACTION_RANK[cand] > _ACTION_RANK[prev]:
-                    rules[bname] = cand
-        for sk_name, sk in p.skills.items():
-            ns = f"{p.expert_id}/{sk_name}"
-            skills[ns] = SkillEntry(ns, sk.description, sk.path, sk.sha256, sk.root)
+        _merge_pack_into_composite(p, servers, tools, rules, skills)
         audit_classes.update(p.policy.audit_classes)
         personas.append(f"## Domain: {p.expert_id}\n{p.persona}")
         h.update(f"{p.expert_id}:{p.pack_sha256}\n".encode())
@@ -270,6 +339,15 @@ def compose_packs(pack_dirs: Sequence[str | Path]) -> ExpertPack:
     index_text = _render_index(comp_persona, skills, tools)
     policy = PolicySpec("deny", frozenset(audit_classes), rules, MAX_INDEX_BYTES * len(packs))
     return ExpertPack(
-        "+".join(p.expert_id for p in packs), packs[0].root, comp_persona, skills, servers,
-        tools, policy, index_text, len(index_text.encode()), h.hexdigest(), tuple(p.root for p in packs),
+        "+".join(p.expert_id for p in packs),
+        packs[0].root,
+        comp_persona,
+        skills,
+        servers,
+        tools,
+        policy,
+        index_text,
+        len(index_text.encode()),
+        h.hexdigest(),
+        tuple(p.root for p in packs),
     )
