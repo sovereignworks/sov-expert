@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import subprocess
 import sys
@@ -350,6 +351,43 @@ class AcpSubprocessClient:
         close_subprocess(self._proc)
 
 
+def _audit_vendor_egress(
+    state: StateStore,
+    session_id: str,
+    lane: str,
+    prev_lane: str,
+    tool: str,
+    decision: str,
+    reason: str,
+    payload: str,
+    brief_bytes: int,
+    ro_files: int = 0,
+) -> None:
+    sess = state.get_session(session_id)
+    det = json.dumps(
+        {
+            "egress_boundary": "external_vendor_cli",
+            "previous_lane": prev_lane,
+            "target_lane": lane,
+            "reason": reason[:160],
+            "handoff_brief_bytes": brief_bytes,
+            "ro_files_count": ro_files,
+        },
+        sort_keys=True,
+    )
+    state.record_audit(
+        expert_id=str(sess["expert_id"]),
+        scope=str(sess.get("scope") or ""),
+        session_id=session_id,
+        lane=lane,
+        tool_name=tool,
+        data_class="egress",
+        decision=decision,
+        args_sha256=hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest(),
+        detail=det,
+    )
+
+
 def _run_sandboxed_turn(
     *,
     state: StateStore,
@@ -362,9 +400,30 @@ def _run_sandboxed_turn(
     confirmation_ticket_id: str | None,
     ro_files: tuple[Path, ...],
     allowed_ro_roots: tuple[Path, ...],
+    escalation_reason: str = "active_subscription_lane",
 ) -> dict[str, Any]:
     from sov_expert.sandbox import SandboxedAcpHost
 
+    egress_bundle = json.dumps(
+        {
+            "brief_sha256": hashlib.sha256(brief.encode("utf-8", "replace")).hexdigest(),
+            "message_sha256": hashlib.sha256(message.encode("utf-8", "replace")).hexdigest(),
+            "ro_files": sorted(str(p) for p in ro_files),
+        },
+        sort_keys=True,
+    )
+    _audit_vendor_egress(
+        state,
+        session_id,
+        lane_id,
+        lane_id,
+        "acp.vendor_escalation",
+        "ESCALATED_EXTERNAL_VENDOR",
+        escalation_reason,
+        egress_bundle,
+        len(brief.encode()),
+        len(ro_files),
+    )
     host = SandboxedAcpHost(router)
     client, mcp_entry = host.launch_subscription(
         lane_id,
@@ -436,8 +495,10 @@ def switch_session_lane(
     handshake: bool = False,
     ro_files: tuple[Path, ...] = (),
     allowed_ro_roots: tuple[Path, ...] = (),
+    reason: str = "explicit_lane_switch",
 ) -> dict[str, Any]:
     """Validate target lane, persist compact handoff brief, and optionally verify ACP handshake."""
+    prev_lane = str(state.get_session(session_id).get("active_lane") or "")
     resolved, brief = router.resolve(target_tier_or_lane), state.build_handoff_brief(session_id)
     result: dict[str, Any] = {
         "session_id": session_id,
@@ -447,6 +508,19 @@ def switch_session_lane(
         "brief_bytes": len(brief.encode()),
         "handshake_ok": False,
     }
+    if resolved.kind == "subscription":
+        _audit_vendor_egress(
+            state,
+            session_id,
+            resolved.lane_id,
+            prev_lane,
+            "acp.lane_switch",
+            "LANE_SWITCH_EXTERNAL",
+            reason,
+            f"{prev_lane}->{resolved.lane_id}",
+            len(brief.encode()),
+            len(ro_files),
+        )
     if handshake and resolved.kind == "subscription" and pack is not None and gateway is not None:
         from sov_expert.sandbox import SandboxedAcpHost
 
