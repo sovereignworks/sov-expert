@@ -252,3 +252,22 @@ def test_real_bwrap_bidirectional_mcp_bridge_and_acp_v1_interop(
         assert t2["write_outcome"]["ok"] is True
         assert t2["write_outcome"]["status"] == "ALLOWED_CONFIRMED" and len(writes) == 1
         assert os.environ.get("SOV_FAKE_SECRET") == "must-not-enter-sandbox"
+
+
+def test_rpc_ignores_acp_tool_call_update_list_content() -> None:
+    """ACP tool_call_update notifications with list content must not crash chunk collection."""
+    from collections import deque
+
+    from sov_expert.rpc import read_jsonrpc_response
+
+    chunks: list[str] = []
+    rbuf = bytearray(
+        b'{"jsonrpc":"2.0","method":"session/update","params":{"update":'
+        b'{"sessionUpdate":"tool_call_update","content":[{"type":"text","text":"x"}]}}}\n'
+        b'{"jsonrpc":"2.0","method":"session/update","params":{"update":'
+        b'{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+        b'{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}\n'
+    )
+    res = read_jsonrpc_response(-1, rbuf, 7, 1.0, deque(), chunks=chunks)
+    assert res == {"stopReason": "end_turn"}
+    assert chunks == ["ok"]

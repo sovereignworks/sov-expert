@@ -122,9 +122,11 @@ def _handle_rpc_notification(
     if chunks is None or msg.get("method") != "session/update":
         return
     upd = (msg.get("params") or {}).get("update") or {}
-    txt = (upd.get("content") or {}).get("text")
-    if upd.get("sessionUpdate") == "agent_message_chunk" and isinstance(txt, str):
-        chunks.append(txt)
+    if not isinstance(upd, dict) or upd.get("sessionUpdate") != "agent_message_chunk":
+        return
+    content = upd.get("content")
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        chunks.append(content["text"])
 
 
 def _pop_jsonrpc_message(rbuf: bytearray) -> dict[str, Any] | None:
