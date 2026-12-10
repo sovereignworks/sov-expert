@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from functools import lru_cache
@@ -27,7 +28,7 @@ def list_contracts() -> list[str]:
 
 
 @lru_cache(maxsize=32)
-def load_schema(contract_id: str) -> dict[str, Any]:
+def _load_schema_raw(contract_id: str) -> dict[str, Any]:
     m = _CONTRACT_RE.fullmatch(str(contract_id or "").strip())
     if m is None:
         raise ContractValidationError(f"Invalid contract ID: {contract_id!r}")
@@ -37,9 +38,18 @@ def load_schema(contract_id: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_schema(contract_id: str) -> dict[str, Any]:
+    return copy.deepcopy(_load_schema_raw(contract_id))
+
+
+@lru_cache(maxsize=32)
+def _validator_for(contract_id: str) -> Draft202012Validator:
+    return Draft202012Validator(_load_schema_raw(contract_id))
+
+
 def validate_contract(contract_id: str, payload: Any) -> dict[str, Any]:
-    validator = Draft202012Validator(load_schema(contract_id))
-    errors = sorted(validator.iter_errors(payload), key=lambda e: list(e.path))
+    validator = _validator_for(contract_id)
+    errors = sorted(validator.iter_errors(payload), key=lambda e: [str(p) for p in e.path])
     if errors:
         e = errors[0]
         loc = ".".join(str(p) for p in e.path) or "<root>"

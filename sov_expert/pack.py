@@ -213,28 +213,40 @@ def _parse_tool_spec(
     return ToolSpec(tname, server, dc.strip(), desc.strip(), schema, ui_res)
 
 
-def _load_ui_resources(root: Path, raw_list: object) -> dict[str, UiResourceSpec]:
+def _parse_ui_resource_entry(
+    root: Path, prefix: str, item: object, seen: dict[str, UiResourceSpec]
+) -> UiResourceSpec:
+    if not isinstance(item, dict):
+        raise PackValidationError("tools.yaml: ui_resource entry must be a mapping")
+    uri, name, rel_path = item.get("uri"), item.get("name"), item.get("path")
+    desc = str(item.get("description") or "").strip()
+    mime = str(item.get("mime_type") or "text/html;profile=mcp-app").strip()
+    if not (isinstance(uri, str) and uri.startswith(prefix) and uri not in seen):
+        raise PackValidationError(
+            f"tools.yaml: ui_resource {uri!r} must be unique and start with {prefix!r}"
+        )
+    if mime != "text/html;profile=mcp-app":
+        raise PackValidationError(f"tools.yaml: ui_resource {uri!r} invalid mime_type")
+    if not (isinstance(name, str) and name.strip() and isinstance(rel_path, str) and rel_path):
+        raise PackValidationError(f"tools.yaml: ui_resource {uri!r} requires name and path")
+    target = _assert_within_root(root / rel_path, root)
+    if not target.is_file() or target.stat().st_size > 256 * 1024:
+        raise PackValidationError(f"tools.yaml: missing or oversized ui_resource {rel_path!r}")
+    sha = hashlib.sha256(target.read_bytes()).hexdigest()
+    return UiResourceSpec(uri, name.strip(), desc, target, sha, root, mime)
+
+
+def _load_ui_resources(root: Path, expert_id: str, raw_list: object) -> dict[str, UiResourceSpec]:
     out: dict[str, UiResourceSpec] = {}
+    prefix = f"ui://{expert_id}/"
     for item in raw_list if isinstance(raw_list, list) else ():
-        if not isinstance(item, dict):
-            raise PackValidationError("tools.yaml: ui_resource entry must be a mapping")
-        uri, name, rel_path = item.get("uri"), item.get("name"), item.get("path")
-        desc = str(item.get("description") or "").strip()
-        mime = str(item.get("mime_type") or "text/html;profile=mcp-app").strip()
-        if not (isinstance(uri, str) and uri.startswith("ui://") and uri not in out):
-            raise PackValidationError(f"tools.yaml: invalid or duplicate ui_resource {uri!r}")
-        if not (isinstance(name, str) and name.strip() and isinstance(rel_path, str) and rel_path):
-            raise PackValidationError(f"tools.yaml: ui_resource {uri!r} requires name and path")
-        target = _assert_within_root(root / rel_path, root)
-        if not target.is_file():
-            raise PackValidationError(f"tools.yaml: missing ui_resource file {rel_path!r}")
-        sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        out[uri] = UiResourceSpec(uri, name.strip(), desc, target, sha, root, mime)
+        spec = _parse_ui_resource_entry(root, prefix, item, out)
+        out[spec.uri] = spec
     return out
 
 
 def _load_tools(
-    root: Path,
+    root: Path, expert_id: str
 ) -> tuple[dict[str, ServerSpec], dict[str, ToolSpec], dict[str, UiResourceSpec]]:
     tp = root / "tools.yaml"
     if not tp.is_file():
@@ -246,12 +258,27 @@ def _load_tools(
     for sname, sdata in (raw.get("servers") or {}).items():
         spec = _parse_server_spec(root, sname, sdata)
         servers[spec.name] = spec
+    ui_res = _load_ui_resources(root, expert_id, raw.get("ui_resources"))
     tools: dict[str, ToolSpec] = {}
     for item in raw.get("tools") or []:
         tspec = _parse_tool_spec(item, servers, tools)
+        if tspec.ui_resource is not None and tspec.ui_resource not in ui_res:
+            raise PackValidationError(
+                f"tools.yaml: tool {tspec.name!r} references undeclared ui_resource {tspec.ui_resource!r}"
+            )
         tools[tspec.name] = tspec
-    ui_res = _load_ui_resources(root, raw.get("ui_resources"))
     return servers, tools, ui_res
+
+
+def _parse_policy_rules(raw_rules: object) -> dict[str, str]:
+    rules: dict[str, str] = {}
+    for k, v in (raw_rules if isinstance(raw_rules, dict) else {}).items():
+        if not isinstance(k, str) or not isinstance(v, str) or v not in _VALID_ACTIONS:
+            raise PackValidationError(f"policy.yaml: invalid rule {k!r}: {v!r}")
+        if k in BUILTIN_TOOL_NAMES and v == "reversible_write":
+            raise PackValidationError(f"policy.yaml: builtin tool {k!r} cannot be reversible_write")
+        rules[k] = v
+    return rules
 
 
 def _load_policy(root: Path) -> PolicySpec:
@@ -275,12 +302,9 @@ def _load_policy(root: Path) -> PolicySpec:
     audit_raw = raw.get("audit_classes") or []
     if not isinstance(audit_raw, list) or not all(isinstance(x, str) for x in audit_raw):
         raise PackValidationError("policy.yaml: audit_classes must be a list of strings")
-    rules: dict[str, str] = {}
-    for k, v in (raw.get("rules") or {}).items():
-        if not isinstance(k, str) or not isinstance(v, str) or v not in _VALID_ACTIONS:
-            raise PackValidationError(f"policy.yaml: invalid rule {k!r}: {v!r}")
-        rules[k] = v
-    return PolicySpec(default_action, frozenset(audit_raw), rules, max_bytes)
+    return PolicySpec(
+        default_action, frozenset(audit_raw), _parse_policy_rules(raw.get("rules")), max_bytes
+    )
 
 
 def _render_index(persona: str, skills: dict[str, SkillEntry], tools: dict[str, ToolSpec]) -> str:
@@ -304,7 +328,7 @@ def load_pack(pack_dir: str | Path) -> ExpertPack:
         raise PackValidationError("Missing or empty persona.md")
     skills, (servers, tools, ui_res), policy = (
         _load_skills(root),
-        _load_tools(root),
+        _load_tools(root, expert_id),
         _load_policy(root),
     )
     index_text = _render_index(persona, skills, tools)

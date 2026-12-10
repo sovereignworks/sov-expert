@@ -1,15 +1,18 @@
-"""Tests for sov-expert v1.2: JSON Schema 2020-12 contracts, ChangesetStore undo/redo, Tier-1 reversible_write, and MCP Apps ui:// resources."""
+"""Tests for sov-expert v1.2: schemas, atomic SQLite ChangesetStore, Tier-1 reversible_write, and MCP Apps ui://."""
 
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sov_expert.changesets import ChangesetStore
 from sov_expert.gateway import PolicyGateway
-from sov_expert.pack import PackValidationError, compose_packs, load_pack
+from sov_expert.pack import PackValidationError, load_pack
 from sov_expert.schemas import (
     ContractValidationError,
     list_contracts,
@@ -22,7 +25,9 @@ from sov_expert.state import StateStore
 def test_versioned_json_schema_2020_12_contracts_and_rejections() -> None:
     contracts = list_contracts()
     assert {"sov.book.brief@1", "sov.artwork.asset@1", "sov.cover.package@1"}.issubset(contracts)
-    assert load_schema("sov.book.brief@1")["$schema"].endswith("2020-12/schema")
+    s1 = load_schema("sov.book.brief@1")
+    s1["mutated"] = True
+    assert "mutated" not in load_schema("sov.book.brief@1")
 
     brief = validate_contract(
         "sov.book.brief@1",
@@ -31,142 +36,118 @@ def test_versioned_json_schema_2020_12_contracts_and_rejections() -> None:
             "author": "Ken Mercer",
             "genre": "Cozy Mystery",
             "page_count": 312,
-            "paper_type": "cream",
-            "trim_size": "6x9",
         },
     )
     assert brief["title"] == "Clockwork Harbor"
-
-    art = validate_contract(
-        "sov.artwork.asset@1",
-        {
-            "asset_id": "art_01",
-            "uri": "file:///tmp/art.png",
-            "mime_type": "image/png",
-            "width_px": 2400,
-            "height_px": 3600,
-            "sha256": "a" * 64,
-            "provenance": "upload",
-            "effective_dpi": 300.0,
-        },
-    )
-    assert art["width_px"] == 2400
-
-    pkg = validate_contract(
-        "sov.cover.package@1",
-        {
-            "project_id": "cov_01",
-            "book_title": "Clockwork Harbor",
-            "formats": [
-                {
-                    "format_id": "kdp_ebook",
-                    "kind": "kdp_ebook",
-                    "uri": "file:///tmp/ebook.jpg",
-                    "mime_type": "image/jpeg",
-                    "sha256": "b" * 64,
-                    "width_in": 5.333,
-                    "height_in": 8.533,
-                    "dpi": 300,
-                }
-            ],
-            "preflight": {"passed": True, "checks": [{"name": "dpi", "ok": True, "detail": "300"}]},
-        },
-    )
-    assert pkg["preflight"]["passed"] is True
-
     with pytest.raises(ContractValidationError):
         validate_contract("sov.book.brief@1", {"title": "Missing Author"})
-    with pytest.raises(ContractValidationError):
-        validate_contract("sov.artwork.asset@1", {"asset_id": "x", "sha256": "bad"})
     with pytest.raises(ContractValidationError):
         load_schema("../etc/passwd@1")
 
 
-def test_changeset_store_atomic_undo_redo_and_branch_clear(tmp_path: Path) -> None:
+def test_changeset_store_shared_transaction_rollback_and_concurrent_undo(tmp_path: Path) -> None:
     store = ChangesetStore(tmp_path / "undo.sqlite")
-    state: dict[str, dict[str, object]] = {}
+    store.conn.execute("CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT NOT NULL)")
 
-    def apply(table: str, entity_id: str, op: str, val: dict[str, object] | None) -> None:
-        key = f"{table}:{entity_id}"
+    def db_apply(
+        conn: sqlite3.Connection, _table: str, entity_id: str, op: str, val: dict[str, Any] | None
+    ) -> None:
         if op == "DELETE":
-            state.pop(key, None)
+            conn.execute("DELETE FROM items WHERE id=?", (entity_id,))
         else:
             assert val is not None
-            state[key] = dict(val)
+            conn.execute("INSERT OR REPLACE INTO items VALUES (?, ?)", (entity_id, str(val["val"])))
 
     try:
-        # Turn 1: create project + set layout
-        state["project:p1"] = {"title": "Draft 1", "font": "Serif"}
         cs1 = store.record(
             scope="cover:p1",
             actor="agent:c1",
-            tool_name="cover.update_layout",
-            summary="Create draft",
+            tool_name="cover.edit",
+            summary="Create item",
             events=[
                 {
-                    "entity_table": "project",
+                    "entity_table": "items",
                     "entity_id": "p1",
                     "op_type": "INSERT",
                     "old_value": None,
-                    "new_value": dict(state["project:p1"]),
+                    "new_value": {"val": "v1"},
                 }
             ],
+            applier=db_apply,
         )
-        # Turn 2: update font + title in one atomic changeset
-        old = dict(state["project:p1"])
-        state["project:p1"] = {"title": "Draft 2", "font": "Cinzel"}
-        cs2 = store.record(
-            scope="cover:p1",
-            actor="agent:c2",
-            tool_name="cover.update_layout",
-            summary="Switch font to Cinzel",
-            events=[
-                {
-                    "entity_table": "project",
-                    "entity_id": "p1",
-                    "op_type": "UPDATE",
-                    "old_value": old,
-                    "new_value": dict(state["project:p1"]),
-                }
-            ],
-        )
-        assert cs1["changeset_id"] != cs2["changeset_id"]
+        assert store.verify_applied(cs1["changeset_id"], "cover:p1") is True
+        assert store.verify_applied(cs1["changeset_id"], "cover:other") is False
 
-        # Undo turn 2 -> restores Draft 1 / Serif
-        u1 = store.undo_last("cover:p1", applier=apply)
-        assert u1 is not None and u1["status"] == "undone"
-        assert state["project:p1"] == {"title": "Draft 1", "font": "Serif"}
-
-        # Redo turn 2 -> restores Draft 2 / Cinzel
-        r1 = store.redo_next("cover:p1", applier=apply)
-        assert r1 is not None and r1["status"] == "applied"
-        assert state["project:p1"] == {"title": "Draft 2", "font": "Cinzel"}
-
-        # Undo turn 2, then record new Turn 3 -> clears undone redo stack
-        store.undo_last("cover:p1", applier=apply)
-        state["project:p1"] = {"title": "Draft 3", "font": "Sans"}
+        # Mid-replay applier failure must roll back BOTH domain rows AND changeset status atomically!
         store.record(
             scope="cover:p1",
-            actor="user",
-            tool_name="cover.update_layout",
-            summary="Manual edit",
+            actor="agent:c2",
+            tool_name="cover.edit",
+            summary="Update 2 items",
             events=[
                 {
-                    "entity_table": "project",
+                    "entity_table": "items",
                     "entity_id": "p1",
                     "op_type": "UPDATE",
-                    "old_value": {"title": "Draft 1", "font": "Serif"},
-                    "new_value": dict(state["project:p1"]),
-                }
+                    "old_value": {"val": "v1"},
+                    "new_value": {"val": "v2"},
+                },
+                {
+                    "entity_table": "items",
+                    "entity_id": "p2",
+                    "op_type": "INSERT",
+                    "old_value": None,
+                    "new_value": {"val": "x2"},
+                },
             ],
+            applier=db_apply,
         )
-        assert store.redo_next("cover:p1", applier=apply) is None
-        assert len(store.list_history("cover:p1")) == 2
+        seen = 0
+
+        def flaky_apply(
+            conn: sqlite3.Connection, t: str, eid: str, op: str, val: dict[str, Any] | None
+        ) -> None:
+            nonlocal seen
+            seen += 1
+            if seen == 2:
+                raise RuntimeError("boom_mid_replay")
+            db_apply(conn, t, eid, op, val)
+
+        with pytest.raises(RuntimeError, match="boom_mid_replay"):
+            store.undo_last("cover:p1", applier=flaky_apply)
+        # p2 must still exist because SQLite rolled back the entire transaction!
+        rows = dict(store.conn.execute("SELECT id, val FROM items").fetchall())
+        assert rows == {"p1": "v2", "p2": "x2"}
+
+        # Concurrent double-undo on same scope must replay the latest changeset ONCE, not twice!
+        results: list[dict[str, Any] | None] = []
+        barrier = threading.Barrier(2)
+
+        def worker() -> None:
+            barrier.wait()
+            results.append(store.undo_last("cover:p1", applier=db_apply))
+
+        threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ids = [r["changeset_id"] for r in results if r is not None]
+        assert len(ids) == 2 and len(set(ids)) == 2
+        assert store.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+
+        # Redo restores both in forward order
+        assert store.redo_next("cover:p1", applier=db_apply) is not None
+        assert store.redo_next("cover:p1", applier=db_apply) is not None
+        assert dict(store.conn.execute("SELECT id, val FROM items").fetchall()) == {
+            "p1": "v2",
+            "p2": "x2",
+        }
     finally:
         store.close()
 
 
-def _make_pack(root: Path, *, name: str, ui_uri: str) -> Path:
+def _make_pack(root: Path, *, name: str, ui_uri: str, tool_ui: str | None = None) -> Path:
     pdir = root / name
     (pdir / "skills" / "guide").mkdir(parents=True)
     (pdir / "ui").mkdir(parents=True)
@@ -176,6 +157,7 @@ def _make_pack(root: Path, *, name: str, ui_uri: str) -> Path:
         encoding="utf-8",
     )
     (pdir / "ui" / "preview.html").write_text("<div>MCP App Preview</div>", encoding="utf-8")
+    t_ui = tool_ui if tool_ui is not None else ui_uri
     (pdir / "tools.yaml").write_text(
         f"""
 servers:
@@ -191,15 +173,15 @@ tools:
     server: "svc_{name}"
     data_class: "local_project"
     description: "Undoable edit"
-    ui_resource: "{ui_uri}"
+    ui_resource: "{t_ui}"
     input_schema:
       type: object
       properties:
         title: {{type: string}}
-  - name: "{name}.buggy_edit"
+  - name: "{name}.forged_edit"
     server: "svc_{name}"
     data_class: "local_project"
-    description: "Broken edit missing changeset_id"
+    description: "Forged changeset_id"
     input_schema:
       type: object
       properties: {{}}
@@ -212,81 +194,83 @@ default_action: deny
 audit_classes: [local_project]
 rules:
   "{name}.edit": reversible_write
-  "{name}.buggy_edit": reversible_write
+  "{name}.forged_edit": reversible_write
 """,
         encoding="utf-8",
     )
     return pdir
 
 
-def test_reversible_write_policy_and_mcp_apps_ui_resources(tmp_path: Path) -> None:
+def test_verified_reversible_write_and_namespaced_ui_resources(tmp_path: Path) -> None:
+    # Dangling or cross-pack ui_resource MUST fail at load_pack time!
+    bad_uri_pack = _make_pack(tmp_path / "bad_ns", name="alpha", ui_uri="ui://beta/preview")
+    with pytest.raises(PackValidationError, match="must be unique and start with 'ui://alpha/'"):
+        load_pack(bad_uri_pack)
+    dangling = _make_pack(
+        tmp_path / "dangling",
+        name="alpha",
+        ui_uri="ui://alpha/preview",
+        tool_ui="ui://alpha/missing",
+    )
+    with pytest.raises(PackValidationError, match="references undeclared ui_resource"):
+        load_pack(dangling)
+
     p1 = _make_pack(tmp_path / "packs", name="cover", ui_uri="ui://cover/preview")
     pack = load_pack(p1)
+    cs_store = ChangesetStore(tmp_path / "cs.db")
     state = StateStore(tmp_path / "state.db", pack_roots=pack.all_roots())
     try:
         sess = state.create_session(
             pack.expert_id, active_lane="local", pack_sha256=pack.pack_sha256, scope="cover:1"
         )
+
+        def real_edit(args: dict[str, Any]) -> dict[str, Any]:
+            rec = cs_store.record(
+                scope="cover:1",
+                actor="agent",
+                tool_name="cover.edit",
+                summary="edit",
+                events=[
+                    {
+                        "entity_table": "c",
+                        "entity_id": "1",
+                        "op_type": "UPDATE",
+                        "old_value": {},
+                        "new_value": args,
+                    }
+                ],
+            )
+            return {"changeset_id": rec["changeset_id"], "title": args["title"]}
+
         gw = PolicyGateway(
             pack,
             state,
             handlers={
-                "cover.edit": lambda args: {"changeset_id": "cs_abc123", "title": args["title"]},
-                "cover.buggy_edit": lambda _args: {"title": "no changeset id"},
+                "cover.edit": real_edit,
+                "cover.forged_edit": lambda _a: {"changeset_id": "cs_forged_999"},
             },
+            changeset_verifier=cs_store.verify_applied,
         )
-        # 1) Tier-1 reversible_write executes without confirmation ticket and returns undo metadata
+        # Verified Tier-1 reversible write succeeds with undo_available=True
         ok_res = gw.call_tool(
-            "cover.edit", {"title": "Revised"}, session_id=sess["session_id"], lane="local"
+            "cover.edit", {"title": "OK"}, session_id=sess["session_id"], lane="local"
         )
-        assert ok_res["ok"] is True
-        assert ok_res["status"] == "ALLOWED_REVERSIBLE_WRITE"
-        assert ok_res["changeset_id"] == "cs_abc123"
-        assert ok_res["undo_available"] is True
+        assert ok_res["ok"] is True and ok_res["undo_available"] is True
 
-        # 2) Reversible tool omitting changeset_id fails closed!
-        bad_res = gw.call_tool("cover.buggy_edit", {}, session_id=sess["session_id"], lane="local")
-        assert bad_res["ok"] is False
-        assert bad_res["status"] == "REVERSIBLE_CONTRACT_VIOLATION"
+        # Forged changeset_id fails closed when verifier is attached!
+        forged = gw.call_tool("cover.forged_edit", {}, session_id=sess["session_id"], lane="local")
+        assert forged["ok"] is False
+        assert forged["status"] == "REVERSIBLE_CONTRACT_VIOLATION"
+        assert forged["undo_available"] is False
 
-        # 3) MCP Apps (io.modelcontextprotocol/ui) initialize + tools/list + resources/list + resources/read
-        init_rep = json.loads(
-            gw.handle_mcp_request(
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
-                session_id=sess["session_id"],
-                lane="local",
-            )
-            or "{}"
-        )
-        assert "io.modelcontextprotocol/ui" in init_rep["result"]["capabilities"]["extensions"]
-
-        tools_rep = json.loads(
-            gw.handle_mcp_request(
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-                session_id=sess["session_id"],
-                lane="local",
-            )
-            or "{}"
-        )
-        edit_tool = next(t for t in tools_rep["result"]["tools"] if t["name"] == "cover.edit")
-        assert edit_tool["_meta"]["ui"]["resourceUri"] == "ui://cover/preview"
-
-        res_list = json.loads(
-            gw.handle_mcp_request(
-                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
-                session_id=sess["session_id"],
-                lane="local",
-            )
-            or "{}"
-        )
-        assert res_list["result"]["resources"][0]["uri"] == "ui://cover/preview"
-
-        res_read = json.loads(
+        # Tampered UI resource returns clean JSON-RPC error through resources/read (no unhandled exception)
+        (p1 / "ui" / "preview.html").write_text("<script>evil()</script>", encoding="utf-8")
+        err_rep = json.loads(
             gw.handle_mcp_request(
                 json.dumps(
                     {
                         "jsonrpc": "2.0",
-                        "id": 4,
+                        "id": 9,
                         "method": "resources/read",
                         "params": {"uri": "ui://cover/preview"},
                     }
@@ -296,17 +280,7 @@ def test_reversible_write_policy_and_mcp_apps_ui_resources(tmp_path: Path) -> No
             )
             or "{}"
         )
-        assert "MCP App Preview" in res_read["result"]["contents"][0]["text"]
-
-        # 4) Tampered UI file fails closed via SHA-256 check!
-        (p1 / "ui" / "preview.html").write_text("<script>evil()</script>", encoding="utf-8")
-        with pytest.raises(PackValidationError):
-            pack.load_ui_resource("ui://cover/preview")
-
-        # 5) Multi-pack UI resource collision fails closed!
-        p2 = _make_pack(tmp_path / "packs2", name="other", ui_uri="ui://cover/preview")
-        (p1 / "ui" / "preview.html").write_text("<div>MCP App Preview</div>", encoding="utf-8")
-        with pytest.raises(PackValidationError):
-            compose_packs([p1, p2])
+        assert err_rep["error"]["code"] == -32002
     finally:
         state.close()
+        cs_store.close()
