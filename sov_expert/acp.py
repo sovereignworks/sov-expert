@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Callable
@@ -21,6 +22,20 @@ from sov_expert.state import StateStore
 
 CompletionFn = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
 ACP_PROTOCOL_VERSION = 1
+
+
+def _chat_completions_url(base_url: str) -> str:
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid local broker base_url: {base_url!r}")
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        new_path = path
+    elif path.endswith("/v1"):
+        new_path = f"{path}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
 
 
 def _openai_chat_completion(
@@ -44,7 +59,7 @@ def _openai_chat_completion(
         **({"tools": openai_tools} if openai_tools else {}),
     }
     req = urllib.request.Request(
-        broker.base_url.rstrip("/") + "/v1/chat/completions",
+        _chat_completions_url(broker.base_url),
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
