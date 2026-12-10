@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sov_expert.acp import LocalAcpAgent, run_session_turn, switch_session_lane
+from sov_expert.check_pack import check_pack
 from sov_expert.config import load_router_config
 from sov_expert.gateway import PolicyGateway
 from sov_expert.pack import compose_packs
@@ -41,6 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pk = sub.add_parser("pack").add_subparsers(dest="pack_cmd", required=True)
     for n in ("validate", "show"):
         pk.add_parser(n).add_argument("pack_dirs", nargs="+")
+    sub.add_parser("check-pack").add_argument("pack_dir")
     ap = sub.add_parser("approvals").add_subparsers(dest="ap_cmd", required=True)
     ap.add_parser("list").add_argument(
         "--status", choices=["pending", "approved", "denied", "consumed"]
@@ -247,6 +249,10 @@ def _run_with_gateway(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.cmd == "check-pack":
+        res = check_pack(args.pack_dir)
+        _emit(res, args.as_json)
+        return 0 if res["ok"] else 1
     if args.cmd == "pack":
         return _run_pack(args)
     if args.cmd == "approvals":
