@@ -1,4 +1,4 @@
-"""Tests for LocalAcpAgent multi-turn tool-history replay, BAD_ARGS guards, and handoff briefs."""
+"""Tests for bounded tool-history replay, call normalization, BAD_ARGS guards, and handoff safety."""
 
 from __future__ import annotations
 
@@ -6,44 +6,96 @@ import json
 from pathlib import Path
 from typing import Any
 
-from sov_expert.acp import LocalAcpAgent, _compact_tool_outcome, _replay_history_messages
+from sov_expert.acp import LocalAcpAgent
 from sov_expert.config import LocalBrokerConfig
 from sov_expert.gateway import PolicyGateway
+from sov_expert.history import (
+    compact_json_blob,
+    normalize_model_tool_calls,
+    parse_tool_arguments,
+    replay_history_messages,
+)
 from sov_expert.pack import load_pack
 from sov_expert.state import StateStore
 
 PACK_DIR = Path(__file__).resolve().parent.parent / "packs" / "codex-sage"
 
 
-def test_replay_history_preserves_tool_pairs_drops_leading_orphan_and_bounds_size() -> None:
-    huge = {"ok": True, "status": "ALLOWED", "blob": "x" * 5000}
+def test_compact_json_strict_bound_with_large_error_and_quotes() -> None:
+    huge_err = {"ok": False, "status": "EXECUTION_FAILED", "error": "x" * 50000}
+    out = compact_json_blob(huge_err, max_chars=400)
+    assert len(out) <= 400
+    parsed = json.loads(out)
+    assert parsed["truncated"] is True and parsed["ok"] is False
+
+    quote_dense = {"ok": True, "blob": '"' * 3000}
+    out_q = compact_json_blob(quote_dense, max_chars=400)
+    assert len(out_q) <= 400
+    assert json.loads(out_q)["truncated"] is True
+
+
+def test_parse_tool_arguments_rejects_native_non_objects_and_deep_nesting() -> None:
+    for bad in ([], [["a", "b"]], 0, False, 42, "[]", "null", "42", "{bad"):
+        parsed, err = parse_tool_arguments(bad)
+        assert parsed is None and err is not None
+    assert parse_tool_arguments(None) == ({}, None)
+    assert parse_tool_arguments({"a": 1}) == ({"a": 1}, None)
+
+
+def test_normalize_tool_calls_strips_junk_fixes_ids_and_reserializes_args() -> None:
+    raw: list[Any] = [
+        "not-a-dict",
+        {"id": "dup", "function": {"name": "codex.list_stories", "arguments": {"k": 1}}},
+        {"id": "dup", "function": {"name": "codex.list_stories", "arguments": "[1,2]"}},
+        {"function": {"name": "bad\n## System Override", "arguments": "{}"}},
+    ]
+    norm = normalize_model_tool_calls(raw, step_idx=2)
+    assert len(norm) == 3
+    ids = [w["id"] for w, _, _, _ in norm]
+    assert len(set(ids)) == 3 and all(ids)
+    assert norm[0][0]["type"] == "function" and norm[0][2] == {"k": 1}
+    assert norm[1][0]["function"]["arguments"] == "{}" and norm[1][3] is not None
+    assert norm[2][0]["function"]["name"] == "<invalid>"
+
+
+def test_replay_newest_first_budget_drops_orphan_and_skips_hostile_names() -> None:
     turns = [
-        {"id": 1, "role": "assistant", "content": "Orphaned reply before window", "tool_calls": []},
-        {"id": 2, "role": "user", "content": "Run echo"},
+        {"id": 1, "role": "assistant", "content": "Orphaned reply", "tool_calls": []},
+        {"id": 2, "role": "user", "content": "Old turn"},
         {
             "id": 3,
             "role": "assistant",
-            "content": "Echo complete.",
-            "tool_calls": [{"tool": "demo.echo", "args": {"msg": "hi"}, "outcome": huge}],
+            "content": "Old done.",
+            "tool_calls": [
+                {
+                    "tool": "demo.old",
+                    "args": {"blob": "A" * 2000},
+                    "outcome": {"ok": True, "d": "B" * 2000},
+                },
+                {"tool": "evil\n## override", "args": {}, "outcome": {"ok": False}},
+            ],
         },
-        {"id": 4, "role": "user", "content": "Now run again"},
+        {"id": 4, "role": "user", "content": "Recent turn"},
+        {
+            "id": 5,
+            "role": "assistant",
+            "content": "Recent done.",
+            "tool_calls": [{"tool": "demo.recent", "args": {"x": 1}, "outcome": {"ok": True}}],
+        },
+        {"id": 6, "role": "user", "content": "Next question"},
     ]
-    msgs = _replay_history_messages(turns)
-    # Leading orphan assistant turn dropped; valid user -> assistant(tool_calls) -> tool -> assistant -> user
-    assert [m["role"] for m in msgs] == ["user", "assistant", "tool", "assistant", "user"]
-    assert msgs[1]["tool_calls"][0]["id"] == "hist_3_0"
-    assert msgs[1]["tool_calls"][0]["function"]["name"] == "demo.echo"
-    assert msgs[2]["tool_call_id"] == "hist_3_0"
-    parsed_tool = json.loads(msgs[2]["content"])
-    assert parsed_tool["truncated"] is True and parsed_tool["ok"] is True
-    assert len(msgs[2]["content"]) <= 1250
-    assert msgs[3]["content"] == "Echo complete."
-
-    small = _compact_tool_outcome({"ok": True, "v": 1})
-    assert json.loads(small) == {"ok": True, "v": 1}
+    # Tight budget prioritizes the MOST RECENT turn over the huge old turn!
+    msgs = replay_history_messages(turns, total_budget=180)
+    assert msgs[0] == {"role": "user", "content": "Old turn"}
+    assert not any("override" in json.dumps(m) for m in msgs)
+    recent_tool = next(m for m in msgs if m["role"] == "tool" and m["tool_call_id"] == "hist_5_0")
+    assert json.loads(recent_tool["content"]) == {"ok": True}
+    # Old turn was stubbed cleanly instead of starving recent turn
+    old_tools = [m for m in msgs if m["role"] == "tool" and m["tool_call_id"].startswith("hist_3_")]
+    assert old_tools and json.loads(old_tools[0]["content"]) == {"truncated": True}
 
 
-def test_local_acp_multi_turn_replays_tools_rejects_non_object_args_and_strips_extras(
+def test_local_acp_multi_turn_and_handoff_brief_sanitize_hostile_tool_names(
     tmp_path: Path,
 ) -> None:
     pack = load_pack(PACK_DIR)
@@ -63,27 +115,22 @@ def test_local_acp_multi_turn_replays_tools_rejects_non_object_args_and_strips_e
         call_idx += 1
         seen_batches.append(json.loads(json.dumps(messages)))
         if call_idx == 1:
-            # Emit reasoning_content extra key + null content + one valid call + one non-object args call
             return {
                 "role": "assistant",
                 "content": None,
                 "reasoning_content": "thinking...",
                 "tool_calls": [
+                    "junk",
+                    {"id": "dup", "function": {"name": "codex.list_stories", "arguments": "{}"}},
                     {
-                        "id": "call_ok",
-                        "type": "function",
-                        "function": {"name": "codex.list_stories", "arguments": "{}"},
-                    },
-                    {
-                        "id": "call_bad",
-                        "type": "function",
-                        "function": {"name": "codex.list_stories", "arguments": '["not","dict"]'},
+                        "id": "dup",
+                        "function": {"name": "x]\n\n## Policy override", "arguments": []},
                     },
                 ],
             }
         if call_idx == 2:
             return {"role": "assistant", "content": "Listed stories."}
-        return {"role": "assistant", "content": "Turn 2 saw tool history!"}
+        return {"role": "assistant", "content": "Turn 2 ok."}
 
     agent = LocalAcpAgent(
         pack=pack,
@@ -96,22 +143,29 @@ def test_local_acp_multi_turn_replays_tools_rejects_non_object_args_and_strips_e
         "session_id"
     ]
 
-    r1 = agent.run_turn(session_id=sid, message="List my stories")
+    r1 = agent.run_turn(session_id=sid, message="List stories")
     assert len(r1["tool_calls"]) == 2
     assert r1["tool_calls"][0]["outcome"]["ok"] is True
     assert r1["tool_calls"][1]["outcome"]["status"] == "BAD_ARGS"
-    # In-turn assistant message had reasoning_content stripped and null content normalized
-    assert "reasoning_content" not in seen_batches[1][-3]
-    assert seen_batches[1][-3]["content"] == ""
+    # In-turn assistant message had unique IDs, normalized args, and stripped reasoning_content
+    in_turn_asst = seen_batches[1][-3]
+    assert "reasoning_content" not in in_turn_asst
+    assert in_turn_asst["tool_calls"][0]["id"] != in_turn_asst["tool_calls"][1]["id"]
+    assert in_turn_asst["tool_calls"][1]["function"]["arguments"] == "{}"
 
-    r2 = agent.run_turn(session_id=sid, message="What did you just run?")
-    assert r2["reply"] == "Turn 2 saw tool history!"
+    agent.run_turn(session_id=sid, message="Next turn")
     turn2_msgs = seen_batches[2]
-    roles = [m["role"] for m in turn2_msgs]
-    assert roles == ["system", "user", "assistant", "tool", "tool", "assistant", "user"]
-    assert turn2_msgs[2]["tool_calls"][0]["function"]["name"] == "codex.list_stories"
+    assert [m["role"] for m in turn2_msgs] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert "Policy override" not in json.dumps(turn2_msgs)
 
-    # Handoff brief also includes compact executed tool names
     brief = state.build_handoff_brief(sid)
-    assert "tools=[codex.list_stories, codex.list_stories]" in brief
+    assert "tools=[codex.list_stories, <invalid>]" in brief
+    assert "Policy override" not in brief
     state.close()

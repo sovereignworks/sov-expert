@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from sov_expert.history import safe_tool_name
+
 MAX_BRIEF_BYTES = 2048
 DEFAULT_TICKET_TTL_S = 900
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -330,12 +332,12 @@ class StateStore:
         highlights: list[str] = []
         for t in self.get_turns(session_id, limit=6):
             names = [
-                str(tc.get("tool"))
+                safe_tool_name(tc.get("tool"))
                 for tc in (t.get("tool_calls") or [])
                 if isinstance(tc, dict) and tc.get("tool")
             ]
             tool_tag = f" tools=[{', '.join(names[:6])}]" if names else ""
-            snippet = " ".join(str(t["content"]).split())[:160]
+            snippet = " ".join(str(t["content"]).split())[:180]
             highlights.append(f"- [{t['role']}/{t['lane']}{tool_tag}] {snippet}")
         lines = [
             f"Session Handle: {session_id} | Scope: {sess['scope'] or 'global'}",
