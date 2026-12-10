@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sovereignworks.local/schemas/book.brief.v1.json",
+  "title": "SOV Book Brief v1 (sov.book.brief@1)",
+  "type": "object",
+  "required": ["title", "author", "genre"],
+  "additionalProperties": true,
+  "properties": {
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "subtitle": { "type": "string", "maxLength": 240 },
+    "author": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "genre": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "subgenre": { "type": "string", "maxLength": 80 },
+    "series_name": { "type": "string", "maxLength": 160 },
+    "series_number": { "type": ["integer", "string"] },
+    "blurb": { "type": "string", "maxLength": 4000 },
+    "summary": { "type": "string", "maxLength": 6000 },
+    "visual_motifs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 120 },
+      "maxItems": 16
+    },
+    "mood": { "type": "string", "maxLength": 120 },
+    "author_bio": { "type": "string", "maxLength": 1200 },
+    "isbn": { "type": "string", "pattern": "^(?:[0-9X-]{10,17})?$" },
+    "imprint": { "type": "string", "maxLength": 120 },
+    "language": { "type": "string", "minLength": 2, "maxLength": 16 },
+    "page_count": { "type": "integer", "minimum": 24, "maximum": 1200 },
+    "paper_type": {
+      "type": "string",
+      "enum": ["white", "cream", "color_standard", "color_premium"]
+    },
+    "trim_size": { "type": "string", "minLength": 3, "maxLength": 24 }
+  }
+}

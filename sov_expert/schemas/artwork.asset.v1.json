@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sovereignworks.local/schemas/artwork.asset.v1.json",
+  "title": "SOV Artwork Asset v1 (sov.artwork.asset@1)",
+  "type": "object",
+  "required": ["asset_id", "uri", "mime_type", "width_px", "height_px", "sha256", "provenance"],
+  "additionalProperties": true,
+  "properties": {
+    "asset_id": { "type": "string", "minLength": 1, "maxLength": 96 },
+    "uri": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "mime_type": {
+      "type": "string",
+      "enum": ["image/png", "image/jpeg", "image/webp", "image/tiff", "image/svg+xml"]
+    },
+    "width_px": { "type": "integer", "minimum": 1, "maximum": 30000 },
+    "height_px": { "type": "integer", "minimum": 1, "maximum": 30000 },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "provenance": {
+      "type": "string",
+      "enum": ["google_image", "local_flux", "upload", "typographic", "upscaled"]
+    },
+    "color_space": { "type": "string", "enum": ["RGB", "RGBA", "CMYK", "L"] },
+    "effective_dpi": { "type": "number", "minimum": 1 },
+    "source_asset_id": { "type": ["string", "null"] },
+    "prompt_summary": { "type": "string", "maxLength": 1000 }
+  }
+}

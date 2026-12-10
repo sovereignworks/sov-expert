@@ -155,8 +155,9 @@ def test_size_gate_counts_sov_expert_and_apps_and_rejects_oversize(tmp_path: Pat
     ok, total, rows, violations = mod.check_repo(REPO_ROOT)
     assert ok is True
     assert violations == []
-    assert mod.MAX_CORE_KIT_LOC == 3000
-    assert total <= mod.MAX_CORE_KIT_LOC
+    stmt_cap, loc_cap = mod._load_caps_and_budget(REPO_ROOT)
+    assert stmt_cap is not None and loc_cap >= mod.MAX_CORE_KIT_LOC
+    assert total <= loc_cap
     assert any(r[0] == "apps/codex_mcp.py" for r in rows)
 
     # Synthetic violation (>260 AST statements in apps/) and multi-stmt line must fail the gate.

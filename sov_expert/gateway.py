@@ -12,11 +12,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TextIO
 
-from sov_expert.pack import ExpertPack, ToolSpec
+from sov_expert.pack import ExpertPack, PackValidationError, ToolSpec
 from sov_expert.rpc import McpStdioClient, UnixSocketServer, jsonrpc_err
 from sov_expert.state import StateStore
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
+ChangesetVerifier = Callable[[str, str], bool]
 
 _BUILTIN_TOOLS: dict[str, ToolSpec] = {
     "expert.load_skill": ToolSpec(
@@ -71,10 +72,16 @@ class PolicyGateway:
     """Single deterministic enforcement point for tool allowlists, audits, and confirmations."""
 
     def __init__(
-        self, pack: ExpertPack, state: StateStore, handlers: dict[str, ToolHandler] | None = None
+        self,
+        pack: ExpertPack,
+        state: StateStore,
+        handlers: dict[str, ToolHandler] | None = None,
+        *,
+        changeset_verifier: ChangesetVerifier | None = None,
     ) -> None:
         self.pack, self.state = pack, state
         self._handlers: dict[str, ToolHandler] = dict(handlers or {})
+        self._changeset_verifier = changeset_verifier
         self._mcp_clients: dict[str, McpStdioClient] = {}
         self._lock = threading.RLock()
 
@@ -90,16 +97,40 @@ class PolicyGateway:
 
     def list_tools(self) -> list[dict[str, Any]]:
         specs = {**_BUILTIN_TOOLS, **self.pack.tools}
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for name, s in sorted(specs.items()):
+            if (act := self._action_for(name)) == "deny":
+                continue
+            item: dict[str, Any] = {
                 "name": s.name,
                 "description": s.description,
                 "data_class": s.data_class,
                 "policy": act,
                 "inputSchema": s.input_schema,
             }
-            for name, s in sorted(specs.items())
-            if (act := self._action_for(name)) != "deny"
+            if s.ui_resource:
+                item["_meta"] = {"ui": {"resourceUri": s.ui_resource}}
+            out.append(item)
+        return out
+
+    def _allowed_ui_uris(self) -> set[str]:
+        return {
+            s.ui_resource
+            for name, s in self.pack.tools.items()
+            if s.ui_resource and self._action_for(name) != "deny"
+        }
+
+    def list_resources(self) -> list[dict[str, Any]]:
+        allowed = self._allowed_ui_uris()
+        return [
+            {
+                "uri": u.uri,
+                "name": u.name,
+                "description": u.description,
+                "mimeType": u.mime_type,
+            }
+            for u in sorted(self.pack.ui_resources.values(), key=lambda x: x.uri)
+            if u.uri in allowed
         ]
 
     def _exec_builtin(
@@ -281,11 +312,7 @@ class PolicyGateway:
                 }
             used_ticket, decision = confirmation_ticket_id, "ALLOWED_CONFIRMED"
         else:
-            decision = (
-                "ALLOWED_PRIVATE_READ"
-                if spec.data_class in self.pack.policy.audit_classes
-                else "ALLOWED"
-            )
+            decision = self._allowed_decision(action, spec)
 
         self._audit(
             session_id, lane, tool_name, spec.data_class, decision, digest, used_ticket, scope=scope
@@ -305,7 +332,66 @@ class PolicyGateway:
                 scope=scope,
             )
             return {"ok": False, "status": "EXECUTION_FAILED", "error": str(exc)}
+        if action == "reversible_write":
+            return self._finalize_reversible(
+                session_id=session_id,
+                lane=lane,
+                spec=spec,
+                digest=digest,
+                scope=scope,
+                decision=decision,
+                result=result,
+            )
         return {"ok": True, "status": decision, "result": result}
+
+    def _allowed_decision(self, action: str, spec: ToolSpec) -> str:
+        if action == "reversible_write":
+            return "ALLOWED_REVERSIBLE_WRITE"
+        if spec.data_class in self.pack.policy.audit_classes:
+            return "ALLOWED_PRIVATE_READ"
+        return "ALLOWED"
+
+    def _finalize_reversible(
+        self,
+        *,
+        session_id: str,
+        lane: str,
+        spec: ToolSpec,
+        digest: str,
+        scope: str,
+        decision: str,
+        result: Any,
+    ) -> dict[str, Any]:
+        cid = str(result.get("changeset_id") or "").strip() if isinstance(result, dict) else ""
+        verified = bool(cid) and (
+            self._changeset_verifier is None or self._changeset_verifier(cid, scope)
+        )
+        if not verified:
+            reason = "missing changeset_id" if not cid else f"unverified changeset_id:{cid}"
+            self._audit(
+                session_id,
+                lane,
+                spec.name,
+                spec.data_class,
+                "REVERSIBLE_CONTRACT_VIOLATION",
+                digest,
+                detail=reason,
+                scope=scope,
+            )
+            return {
+                "ok": False,
+                "status": "REVERSIBLE_CONTRACT_VIOLATION",
+                "undo_available": False,
+                "committed_without_undo": True,
+                "error": f"reversible_write tool {spec.name} violated undo contract ({reason})",
+            }
+        return {
+            "ok": True,
+            "status": decision,
+            "changeset_id": cid,
+            "undo_available": True,
+            "result": result,
+        }
 
     def _handle_mcp_tool_call(
         self, req_id: Any, params: dict[str, Any], *, session_id: str, lane: str
@@ -361,8 +447,12 @@ class PolicyGateway:
         if method == "initialize":
             res: dict[str, Any] = {
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sov-expert-gateway", "version": "0.1.0"},
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/ui": {}},
+                },
+                "serverInfo": {"name": "sov-expert-gateway", "version": "0.2.0"},
             }
             return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res})
         if method == "ping":
@@ -371,9 +461,57 @@ class PolicyGateway:
             return json.dumps(
                 {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools()}}
             )
+        if method == "resources/list":
+            return json.dumps(
+                {"jsonrpc": "2.0", "id": req_id, "result": {"resources": self.list_resources()}}
+            )
+        if method == "resources/read":
+            return self._handle_resource_read(req_id, params, session_id=session_id, lane=lane)
         if method == "tools/call":
             return self._handle_mcp_tool_call(req_id, params, session_id=session_id, lane=lane)
         return jsonrpc_err(req_id, -32601, f"Unknown method: {method}")
+
+    def _handle_resource_read(
+        self, req_id: Any, params: dict[str, Any], *, session_id: str, lane: str
+    ) -> str:
+        uri = str(params.get("uri", ""))
+        digest = canonical_args({"uri": uri})[1]
+        if uri not in self._allowed_ui_uris():
+            self._audit(
+                session_id,
+                lane,
+                "resources/read",
+                "ui_resource",
+                "DENIED",
+                digest,
+                detail=uri[:120],
+            )
+            return jsonrpc_err(req_id, -32002, "UI resource not allowed")
+        try:
+            spec, html = self.pack.load_ui_resource(uri)
+        except (KeyError, PackValidationError, ValueError, OSError) as exc:
+            self._audit(
+                session_id,
+                lane,
+                "resources/read",
+                "ui_resource",
+                "UI_RESOURCE_ERROR",
+                digest,
+                detail=str(exc)[:180],
+            )
+            return jsonrpc_err(req_id, -32002, "UI resource unavailable or integrity check failed")
+        self._audit(
+            session_id, lane, "resources/read", "ui_resource", "ALLOWED", digest, detail=uri[:120]
+        )
+        return json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{"uri": spec.uri, "mimeType": spec.mime_type, "text": html}]
+                },
+            }
+        )
 
     def serve_mcp_stdio(
         self, *, session_id: str, lane: str, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout
