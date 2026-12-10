@@ -74,6 +74,15 @@ def test_normalize_tool_calls_strips_junk_fixes_ids_and_reserializes_args() -> N
     assert norm[3].wire["function"]["name"] == "invalid_tool" and norm[3].valid_name is False
     assert norm[4].args == {}
 
+    # Directly exercise the B1 synthesized-ID collision while-loop (`call_0_1` -> `call_0_2_x`)
+    fn = {"name": "codex.list_stories", "arguments": "{}"}
+    c1 = normalize_model_tool_calls([{"id": "call_0_1", "function": fn}, {"function": fn}], 0)
+    assert [c.wire["id"] for c in c1] == ["call_0_1", "call_0_2_x"]
+    c2 = normalize_model_tool_calls(
+        [{"id": "call_0_1", "function": fn}, {"id": "call_0_1", "function": fn}], 0
+    )
+    assert [c.wire["id"] for c in c2] == ["call_0_1", "call_0_2_x"]
+
 
 def test_replay_newest_first_budget_drops_orphan_and_skips_hostile_names() -> None:
     turns = [

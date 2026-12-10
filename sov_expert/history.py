@@ -83,7 +83,7 @@ def parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any] | None, str | No
             parsed = raw_args
         if not isinstance(parsed, dict):
             return None, "tool arguments must be a JSON object"
-        json.dumps(parsed, allow_nan=False)
+        json.dumps(parsed, sort_keys=True, allow_nan=False)
         return parsed, None
     except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
         return None, str(exc)
