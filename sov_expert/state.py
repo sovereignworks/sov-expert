@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from sov_expert.history import safe_tool_name
+
 MAX_BRIEF_BYTES = 2048
 DEFAULT_TICKET_TTL_S = 900
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -327,14 +329,21 @@ class StateStore:
 
     def build_handoff_brief(self, session_id: str, max_bytes: int = MAX_BRIEF_BYTES) -> str:
         sess = self.get_session(session_id)
+        highlights: list[str] = []
+        for t in self.get_turns(session_id, limit=6):
+            names = [
+                safe_tool_name(tc.get("tool"))
+                for tc in (t.get("tool_calls") or [])
+                if isinstance(tc, dict) and tc.get("tool")
+            ]
+            tool_tag = f" tools=[{', '.join(names[:6])}]" if names else ""
+            snippet = " ".join(str(t["content"]).split())[:180]
+            highlights.append(f"- [{t['role']}/{t['lane']}{tool_tag}] {snippet}")
         lines = [
             f"Session Handle: {session_id} | Scope: {sess['scope'] or 'global'}",
             f"Expert: {sess['expert_id']} | Previous Lane: {sess['active_lane']}",
             "Recent Turn Highlights:",
-            *[
-                f"- [{t['role']}/{t['lane']}] {' '.join(str(t['content']).split())[:180]}"
-                for t in self.get_turns(session_id, limit=6)
-            ],
+            *highlights,
         ]
         enc = "\n".join(lines).encode()
         return (

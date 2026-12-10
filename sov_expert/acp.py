@@ -16,6 +16,11 @@ from typing import Any, TextIO
 
 from sov_expert.config import LocalBrokerConfig, RouterConfig
 from sov_expert.gateway import PolicyGateway
+from sov_expert.history import (
+    NormalizedToolCall,
+    normalize_model_tool_calls,
+    replay_history_messages,
+)
 from sov_expert.pack import ExpertPack
 from sov_expert.rpc import close_subprocess, drain_stderr, jsonrpc_err, send_and_read_rpc
 from sov_expert.state import StateStore
@@ -128,41 +133,45 @@ class LocalAcpAgent:
             return {"ok": True}
         raise ValueError(f"Unknown ACP method: {method}")
 
-    def _exec_model_tool_call(
-        self, tc: dict[str, Any], session_id: str, ticket: str | None
-    ) -> tuple[str, dict[str, Any], dict[str, Any], str | None]:
-        fn = tc.get("function") or {}
-        tname = str(fn.get("name", ""))
-        raw_args = fn.get("arguments", "{}")
-        try:
-            targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
-        except (json.JSONDecodeError, TypeError) as exc:
-            return tname, {}, {"ok": False, "status": "BAD_ARGS", "error": str(exc)}, ticket
-        outcome = self.gateway.call_tool(
-            tname, targs, session_id=session_id, lane=self.lane_id, confirmation_ticket_id=ticket
-        )
-        next_ticket = (
-            None
-            if outcome.get("status") in ("ALLOWED_CONFIRMED", "CONFIRMATION_INVALID")
-            else ticket
-        )
-        return tname, targs, outcome, next_ticket
-
     def _run_tool_batch(
         self,
-        tool_calls: list[dict[str, Any]],
+        normalized: list[NormalizedToolCall],
         session_id: str,
         ticket: str | None,
         messages: list[dict[str, Any]],
         executed: list[dict[str, Any]],
     ) -> tuple[dict[str, Any] | None, str, str | None]:
-        for tc in tool_calls:
-            tname, targs, outcome, ticket = self._exec_model_tool_call(tc, session_id, ticket)
-            executed.append({"tool": tname, "args": targs, "outcome": outcome})
+        for call in normalized:
+            if not call.valid_name:
+                targs: dict[str, Any] = {}
+                outcome: dict[str, Any] = {
+                    "ok": False,
+                    "status": "UNKNOWN_TOOL",
+                    "error": "invalid tool name",
+                }
+            elif call.error is not None or call.args is None:
+                targs = {}
+                outcome = {
+                    "ok": False,
+                    "status": "BAD_ARGS",
+                    "error": call.error or "invalid arguments",
+                }
+            else:
+                targs = call.args
+                outcome = self.gateway.call_tool(
+                    call.name,
+                    targs,
+                    session_id=session_id,
+                    lane=self.lane_id,
+                    confirmation_ticket_id=ticket,
+                )
+                if outcome.get("status") in ("ALLOWED_CONFIRMED", "CONFIRMATION_INVALID"):
+                    ticket = None
+            executed.append({"tool": call.name, "args": targs, "outcome": outcome})
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": str(tc.get("id", "call_0")),
+                    "tool_call_id": call.wire["id"],
                     "content": json.dumps(outcome, sort_keys=True),
                 }
             )
@@ -180,25 +189,32 @@ class LocalAcpAgent:
         if sess.get("summary_brief"):
             sys_parts.append(f"## Active Session Handoff Brief\n{sess['summary_brief']}")
         messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-        for turn in self.state.get_turns(
+        recent_turns = self.state.get_turns(
             session_id, limit=8, expected_expert_id=self.pack.expert_id
-        ):
-            if turn["role"] in ("user", "assistant"):
-                messages.append({"role": turn["role"], "content": turn["content"]})
+        )
+        messages.extend(replay_history_messages(recent_turns))
         tools = self.gateway.list_tools()
         executed: list[dict[str, Any]] = []
         pending: dict[str, Any] | None = None
         reply = ""
         ticket = confirmation_ticket_id
-        for _ in range(self.broker.max_tool_steps):
+        for step_idx in range(self.broker.max_tool_steps):
             msg = self._complete(messages, tools)
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                reply = str(msg.get("content") or "")
+            normalized = normalize_model_tool_calls(msg.get("tool_calls"), step_idx)
+            if not normalized:
+                raw_content = msg.get("content")
+                reply = raw_content if isinstance(raw_content, str) else str(raw_content or "")
                 break
-            messages.append(msg)
+            raw_content = msg.get("content")
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": raw_content if isinstance(raw_content, str) else "",
+                    "tool_calls": [call.wire for call in normalized],
+                }
+            )
             pending, reply, ticket = self._run_tool_batch(
-                tool_calls, session_id, ticket, messages, executed
+                normalized, session_id, ticket, messages, executed
             )
             if pending is not None:
                 break
