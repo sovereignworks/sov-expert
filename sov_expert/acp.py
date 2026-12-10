@@ -22,6 +22,79 @@ from sov_expert.state import StateStore
 
 CompletionFn = Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]]
 ACP_PROTOCOL_VERSION = 1
+_MAX_REPLAY_RESULT_CHARS = 1200
+_MAX_REPLAY_TOOLS_PER_TURN = 16
+_MAX_REPLAY_TOTAL_CHARS = 16000
+
+
+def _compact_tool_outcome(outcome: Any, max_chars: int = _MAX_REPLAY_RESULT_CHARS) -> str:
+    raw = json.dumps(outcome, sort_keys=True, separators=(",", ":"))
+    if len(raw) <= max_chars:
+        return raw
+    summary: dict[str, Any] = {"truncated": True, "preview": raw[: max(64, max_chars - 120)]}
+    if isinstance(outcome, dict):
+        for key in ("ok", "status", "changeset_id", "error"):
+            if key in outcome:
+                summary[key] = outcome[key]
+    return json.dumps(summary, sort_keys=True, separators=(",", ":"))
+
+
+def _replay_assistant_turn(
+    turn: dict[str, Any], remaining_budget: int
+) -> tuple[list[dict[str, Any]], int]:
+    out: list[dict[str, Any]] = []
+    tid = turn.get("id", 0)
+    raw_calls = turn.get("tool_calls") or []
+    valid = [
+        tc
+        for tc in raw_calls[:_MAX_REPLAY_TOOLS_PER_TURN]
+        if isinstance(tc, dict)
+        and isinstance(tc.get("tool"), str)
+        and tc["tool"]
+        and isinstance(tc.get("args", {}), dict)
+    ]
+    if valid and remaining_budget > 0:
+        api_calls: list[dict[str, Any]] = []
+        tool_msgs: list[dict[str, Any]] = []
+        for idx, tc in enumerate(valid):
+            call_id = f"hist_{tid}_{idx}"
+            payload = _compact_tool_outcome(tc.get("outcome"))
+            if len(payload) > remaining_budget:
+                break
+            remaining_budget -= len(payload)
+            api_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc["tool"],
+                        "arguments": json.dumps(tc.get("args") or {}, sort_keys=True),
+                    },
+                }
+            )
+            tool_msgs.append({"role": "tool", "tool_call_id": call_id, "content": payload})
+        if api_calls:
+            out.append({"role": "assistant", "content": "", "tool_calls": api_calls})
+            out.extend(tool_msgs)
+    content = str(turn.get("content") or "")
+    if content or not out:
+        out.append({"role": "assistant", "content": content})
+    return out, remaining_budget
+
+
+def _replay_history_messages(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replay bounded user/assistant/tool history cleanly so local models preserve tool behavior."""
+    start = next((i for i, t in enumerate(turns) if t.get("role") == "user"), len(turns))
+    messages: list[dict[str, Any]] = []
+    budget = _MAX_REPLAY_TOTAL_CHARS
+    for turn in turns[start:]:
+        role = turn.get("role")
+        if role == "user":
+            messages.append({"role": "user", "content": str(turn.get("content") or "")})
+        elif role == "assistant":
+            replayed, budget = _replay_assistant_turn(turn, budget)
+            messages.extend(replayed)
+    return messages
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -135,8 +208,11 @@ class LocalAcpAgent:
         tname = str(fn.get("name", ""))
         raw_args = fn.get("arguments", "{}")
         try:
-            targs = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
-        except (json.JSONDecodeError, TypeError) as exc:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+            if not isinstance(parsed, dict):
+                raise TypeError("tool arguments must be a JSON object")
+            targs = parsed
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return tname, {}, {"ok": False, "status": "BAD_ARGS", "error": str(exc)}, ticket
         outcome = self.gateway.call_tool(
             tname, targs, session_id=session_id, lane=self.lane_id, confirmation_ticket_id=ticket
@@ -180,11 +256,10 @@ class LocalAcpAgent:
         if sess.get("summary_brief"):
             sys_parts.append(f"## Active Session Handoff Brief\n{sess['summary_brief']}")
         messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-        for turn in self.state.get_turns(
+        recent_turns = self.state.get_turns(
             session_id, limit=8, expected_expert_id=self.pack.expert_id
-        ):
-            if turn["role"] in ("user", "assistant"):
-                messages.append({"role": turn["role"], "content": turn["content"]})
+        )
+        messages.extend(_replay_history_messages(recent_turns))
         tools = self.gateway.list_tools()
         executed: list[dict[str, Any]] = []
         pending: dict[str, Any] | None = None
@@ -196,7 +271,13 @@ class LocalAcpAgent:
             if not tool_calls:
                 reply = str(msg.get("content") or "")
                 break
-            messages.append(msg)
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": str(msg.get("content") or ""),
+                    "tool_calls": tool_calls,
+                }
+            )
             pending, reply, ticket = self._run_tool_batch(
                 tool_calls, session_id, ticket, messages, executed
             )
