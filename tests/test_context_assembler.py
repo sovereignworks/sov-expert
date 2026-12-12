@@ -108,5 +108,23 @@ def test_context_assembler_recalls_scene19_character_traits_diagnostics_and_scop
         assert "recognizes the wax seal by touch" in prompt_text
         # Zero cross-book leakage!
         assert "Captain Orlov" not in prompt_text
+
+        # Exact scene number match: "scene 1" must NOT falsely rank scenes 10/11/12.
+        from sov_expert.context import select_relevant_sections
+
+        s1 = select_relevant_sections(sections, "scene 1")
+        assert [s["position"] for s in s1] == [1]
+
+        # Full Swain, full focused prose, and all diagnostics (>12) are preserved without truncation.
+        sections[18]["swain"] = {"goal": "G" * 350, "disaster": "UNIQUE_DISASTER_TAIL"}
+        sections[18]["prose"] = ("P" * 1300) + " UNIQUE_PROSE_ENDING"
+        bundle["diagnostics"] = [
+            {"severity": "warning", "code": "check", "message": f"Diagnostic #{i}"}
+            for i in range(1, 16)
+        ]
+        full_prompt = "\n".join(assemble_work_context(bundle, "Check scene 19"))
+        assert "UNIQUE_DISASTER_TAIL" in full_prompt
+        assert "UNIQUE_PROSE_ENDING" in full_prompt
+        assert "Diagnostic #15" in full_prompt
     finally:
         store.close()

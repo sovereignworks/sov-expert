@@ -10,9 +10,7 @@ from sov_expert.state import StateStore
 
 _SCENE_NUM_RE = re.compile(r"\b(?:scene|chapter|beat)\s*#?\s*(\d+)\b", re.IGNORECASE)
 _WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
-_STOP = frozenset(
-    {"the", "and", "for", "that", "this", "with", "from", "have", "what", "must", "about", "there"}
-)
+_STOP = frozenset({"the", "and", "for", "that", "this", "with", "from", "scene", "chapter", "beat"})
 
 
 def _tokens(text: str) -> set[str]:
@@ -27,7 +25,7 @@ def _section_score(
     )
     keys = ("title", "chapter_title", "beat_goal", "pov", "location", "prose")
     blob = " ".join(str(sec.get(k) or "") for k in keys).lower()
-    if any(f"scene {n}" in blob or f"chapter {n}" in blob for n in nums):
+    if nums and ({int(m) for m in _SCENE_NUM_RE.findall(blob)} & nums):
         score += 60
     return score + sum(4 for tok in toks if tok in blob)
 
@@ -109,9 +107,9 @@ def _fmt_sec(sec: dict[str, Any]) -> str:
     raw_sw = sec.get("swain")
     sw: dict[str, Any] = raw_sw if isinstance(raw_sw, dict) else {}
     if sw_bits := [f"{k}={v}" for k, v in sw.items() if v]:
-        lines.append(f"  Swain: {'; '.join(sw_bits)[:300]}")
+        lines.append(f"  Swain: {'; '.join(sw_bits)}")
     if prose := str(sec.get("prose") or "").strip():
-        lines.append(f"  Prose: {prose[:1200]}")
+        lines.append(f"  Prose: {prose}")
     return "\n".join(lines)
 
 
@@ -135,7 +133,7 @@ def _fmt_blocks(
     if diags:
         dl = [
             f"- [{d.get('severity', 'warning').upper()}/{d.get('code', 'check')}] {d.get('message', '')}"
-            for d in diags[:12]
+            for d in diags
         ]
         out.append("LIVE DIAGNOSTICS & CONSTRAINTS:\n" + "\n".join(dl))
     out.append(
