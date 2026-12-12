@@ -27,7 +27,7 @@ def _section_score(
     blob = " ".join(str(sec.get(k) or "") for k in keys).lower()
     if nums and ({int(m) for m in _SCENE_NUM_RE.findall(blob)} & nums):
         score += 60
-    return score + sum(4 for tok in toks if tok in blob)
+    return score + 4 * len(toks & _tokens(blob))
 
 
 def select_relevant_sections(

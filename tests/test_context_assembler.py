@@ -114,6 +114,8 @@ def test_context_assembler_recalls_scene19_character_traits_diagnostics_and_scop
 
         s1 = select_relevant_sections(sections, "scene 1")
         assert [s["position"] for s in s1] == [1]
+        many = [{"position": i, "title": f"Scene {i}"} for i in range(1, 1011)]
+        assert [s["position"] for s in select_relevant_sections(many, "scene 100")] == [100]
 
         # Full Swain, full focused prose, and all diagnostics (>12) are preserved without truncation.
         sections[18]["swain"] = {"goal": "G" * 350, "disaster": "UNIQUE_DISASTER_TAIL"}
